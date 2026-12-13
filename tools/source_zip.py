@@ -1,0 +1,36 @@
+"""Export the independent demo from an explicit list, never an entire workspace."""
+from pathlib import Path
+from zipfile import ZIP_DEFLATED, ZipFile
+
+ROOT = Path(__file__).resolve().parents[1]
+FILES = {
+    "": ".gitignore LICENSE README.md requirements.txt start.bat play.py",
+    "bandori_chess": (
+        "__init__.py companion.py game_session.py llm_api_compat.py llm_thinking.py "
+        "local_voice.py openings.py personas.py relationship.py review_engine.py server.py settings.py table_mood.py tts.py web_models.py"
+    ),
+    "bandori_chess/static": "app.js index.html pieces.js styles.css web_actor.js",
+    "tests": "test_chess.py",
+    "tools": "portraits.py source_zip.py web_smoke.py",
+    "web_stage": "build.mjs",
+    "web_stage/public": "clock.js fflate.txt lucide.txt mochi.txt notices.txt runtime.js",
+    "web_stage/public/lin": "atlas.png lin.moc3 lin.model3.json Idle.motion3.json Wave.motion3.json warm.exp3.json",
+}
+
+
+def main():
+    target = ROOT / ".runtime" / "BandoriChess-source.zip"
+    target.parent.mkdir(exist_ok=True)
+    with ZipFile(target.with_suffix(".tmp"), "w", ZIP_DEFLATED) as archive:
+        for folder, names in FILES.items():
+            for name in names.split():
+                path = ROOT / folder / name
+                if path.resolve() != path or not path.is_file():
+                    raise ValueError(f"Expected a regular project file: {path}")
+                archive.write(path, Path("BandoriChess") / path.relative_to(ROOT))
+    target.with_suffix(".tmp").replace(target)
+    print(target)
+
+
+if __name__ == "__main__":
+    main()

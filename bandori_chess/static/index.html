@@ -1,0 +1,591 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Bandori Chess · 少女国际象棋对弈室</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 45 45'%3E%3Cpath d='M22.5 9c-2.21 0-4 1.79-4 4 0 .89.29 1.71.78 2.38C17.33 16.5 16 18.59 16 21c0 2.03.94 3.84 2.41 5.03-3 1.06-7.41 5.55-7.41 13.47h23c0-7.92-4.41-12.41-7.41-13.47 1.47-1.19 2.41-3 2.41-5.03 0-2.41-1.33-4.5-3.28-5.62.49-.67.78-1.49.78-2.38 0-2.21-1.79-4-4-4z' fill='%238fa2d8' stroke='%23161920' stroke-width='1.6'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body data-board-theme="green">
+  <!-- Top Rail -->
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-pawn" aria-hidden="true">♟</span>
+      <div class="brand-text">
+        <div class="brand-title">Bandori<span>Chess</span></div>
+        <div class="brand-sub">少女国际象棋对弈室 · <span id="engineBadge">Stockfish</span></div>
+      </div>
+    </div>
+
+    <div class="topbar-actions">
+      <button id="btnToggleEval" class="rail-btn active" title="显示或隐藏左侧实时胜率条">
+        <span class="rail-ico">📊</span><span>评估条</span>
+      </button>
+      <button id="btnOpenVoiceModal" class="rail-btn" title="角色语音与落子音效设置">
+        <span class="rail-ico">🔊</span><span id="voiceBtnText">声音</span>
+      </button>
+      <label class="rail-select" title="切换棋盘配色">
+        <span class="rail-ico">🎨</span>
+        <select id="selBoardTheme">
+          <option value="green">经典绿</option>
+          <option value="wood">胡桃木</option>
+          <option value="ocean">冰川蓝</option>
+          <option value="roselia">Roselia 紫</option>
+          <option value="mygo">MyGO 蓝</option>
+        </select>
+      </label>
+
+      <button id="btnOpenLlmModal" class="rail-btn llm-btn" title="配置 AI 大模型与语音">
+        <span class="rail-ico">🔑</span><span id="llmStatusText">AI 配置</span>
+      </button>
+      <button id="btnOpenNewGameModal" class="primary-btn">
+        <span class="rail-ico">⚔️</span><span>新对局</span>
+      </button>
+    </div>
+  </header>
+
+  <!-- Main Arena: left = data panels, centre = board, right = cast (portrait + subtitle) -->
+  <main class="arena">
+    <!-- ============ LEFT: move list / review ============ -->
+    <aside class="sidebar" id="gameSidebar" aria-label="棋谱与复盘">
+      <nav class="sidebar-tabs" role="tablist">
+        <button class="tab-btn active" data-tab="play" role="tab" title="棋谱"><span class="tab-icon">♟️</span><span class="tab-label">棋谱</span></button>
+        <button class="tab-btn" data-tab="review" role="tab" title="复盘"><span class="tab-icon">📊</span><span class="tab-label">复盘</span></button>
+        <button class="sidebar-collapse-btn" id="btnCollapseSidebar" type="button" aria-label="折叠侧栏" aria-expanded="true" title="折叠侧栏">◀</button>
+      </nav>
+
+      <!-- TAB 1: Moves -->
+      <div class="tab-panel active" id="tab-play">
+        <div class="move-nav-bar">
+          <button class="nav-step-btn" id="btnNavStart" title="回到开局 (Home)">⏮</button>
+          <button class="nav-step-btn" id="btnNavPrev" title="上一步 (←)">◀</button>
+          <span class="ply-indicator" id="plyIndicator">第 0 / 0 手</span>
+          <button class="nav-step-btn" id="btnNavNext" title="下一步 (→)">▶</button>
+          <button class="nav-step-btn" id="btnNavEnd" title="最新局面 (End)">⏭</button>
+        </div>
+
+        <div class="moves-table-wrap" id="movesTableWrap">
+          <table class="moves-table">
+            <thead>
+              <tr>
+                <th class="col-num">#</th>
+                <th>白方</th>
+                <th>黑方</th>
+              </tr>
+            </thead>
+            <tbody id="movesTableBody"></tbody>
+          </table>
+          <div class="empty-moves-hint" id="emptyMovesHint">
+            <div class="empty-moves-icon">♟</div>
+            <p>点一下棋子，再点发光的位置就能走棋；也可以直接拖动。</p>
+            <p class="empty-moves-sub">按住右键拖动可以画战术箭头，右键点格子做标记。</p>
+          </div>
+        </div>
+
+        <!-- Selected Move Inspector -->
+        <div class="move-inspector hidden" id="moveInspector">
+          <div class="inspector-left">
+            <span class="cls-pill" id="inspBadge">★ 最佳</span>
+            <span class="inspector-text" id="inspText">准确度 100%</span>
+          </div>
+          <div class="inspector-btns">
+            <button class="tiny-btn" id="btnCoachThisMove">👩‍🏫 讲解</button>
+            <button class="tiny-btn warn" id="btnRetryThisMove">🔄 重下</button>
+          </div>
+        </div>
+
+        <!-- Controls -->
+        <div class="controls-grid">
+          <button class="ctrl-btn" id="btnHint">💡 请求提示</button>
+          <button class="ctrl-btn" id="btnTakeback">↩️ 悔棋一步</button>
+          <button class="ctrl-btn" id="btnOfferDraw">🤝 提议和棋</button>
+          <button class="ctrl-btn danger" id="btnResign">🏳️ 认输</button>
+          <button class="ctrl-btn wide" id="btnRunReview">📊 赛后深度复盘</button>
+          <button class="ctrl-btn wide ghost" id="btnOpenPgnModal">📋 PGN / FEN 导入导出</button>
+        </div>
+      </div>
+
+      <!-- TAB 2: Review -->
+      <div class="tab-panel" id="tab-review">
+        <div class="review-empty" id="reviewEmptyState">
+          <div class="review-empty-icon">📊</div>
+          <h3>赛后深度复盘</h3>
+          <p>用 Stockfish 16 逐手重算双方胜率，给出准确度、表现分、胜率曲线，以及妙手、佳着、漏着等十类着法统计，最后由少女陪你讲关键转折。</p>
+          <button class="primary-btn" id="btnRunReviewFromTab">🚀 生成复盘报告</button>
+        </div>
+
+        <div class="review-content hidden" id="reviewContent">
+          <div class="accuracy-cards">
+            <div class="acc-card white-card">
+              <div class="acc-player" id="revWhiteName">白方</div>
+              <div class="acc-value" id="revWhiteAcc">--%</div>
+              <div class="acc-elo">表现分 <b id="revWhiteElo">----</b></div>
+              <div class="acc-phases" id="revWhitePhases">开局 -- · 中盘 -- · 残局 --</div>
+            </div>
+            <div class="acc-card black-card">
+              <div class="acc-player" id="revBlackName">黑方</div>
+              <div class="acc-value" id="revBlackAcc">--%</div>
+              <div class="acc-elo">表现分 <b id="revBlackElo">----</b></div>
+              <div class="acc-phases" id="revBlackPhases">开局 -- · 中盘 -- · 残局 --</div>
+            </div>
+          </div>
+
+          <div class="eval-chart-box">
+            <div class="chart-caption">胜率曲线 · 点击任意位置跳到那一手</div>
+            <svg id="evalChartSvg" viewBox="0 0 420 110" class="eval-chart-svg"></svg>
+          </div>
+
+          <table class="cls-summary-table">
+            <thead>
+              <tr>
+                <th>白方</th>
+                <th>着法评级</th>
+                <th>黑方</th>
+              </tr>
+            </thead>
+            <tbody id="clsSummaryBody"></tbody>
+          </table>
+
+          <div class="key-moments-section">
+            <div class="section-subtitle">⚡ 关键转折</div>
+            <div id="keyMomentsList" class="key-moments-list"></div>
+          </div>
+        </div>
+      </div>
+    </aside>
+
+    <!-- ============ CENTRE: board ============ -->
+    <section class="board-column" aria-label="棋盘">
+      <!-- Opponent strip + relationship meters -->
+      <div class="player-bar opponent-strip" id="topPlayerBar">
+        <div class="player-ident">
+          <div class="mini-avatar-wrap" id="topAvatarWrap">
+            <img id="topAvatarImg" alt="对手头像" />
+            <span id="topUserGlyph" class="hidden">🧑</span>
+          </div>
+          <div class="player-meta">
+            <div class="player-name-row">
+              <span class="player-name" id="topPlayerName">对手</span>
+              <span class="elo-badge" id="topPlayerElo">1880</span>
+              <span class="style-chip" id="topStyleChip">贵族古典控制型</span>
+            </div>
+            <div class="captured-row">
+              <span class="captured-icons" id="topCaptured"></span>
+              <span class="material-adv" id="topMaterialAdv"></span>
+            </div>
+          </div>
+        </div>
+
+        <div class="rel-meters" id="relMeters">
+          <span title="长期记忆中的好感度">💖 好感 <b id="relAffection">50</b><i id="relAffLabel">普通</i></span>
+          <span title="信任度">🤝 信任 <b id="relTrust">50</b></span>
+          <span title="当前心情">🎭 <b id="relMood">平静</b></span>
+        </div>
+
+        <div class="player-right">
+          <div class="clock-box" id="topClock">10:00</div>
+        </div>
+      </div>
+
+      <!-- Eval Bar + Board Stage -->
+      <div class="board-stage">
+        <div class="eval-bar" id="evalBar" title="Stockfish 实时胜率评估">
+          <div class="eval-black-fill" id="evalBlackFill"></div>
+          <div class="eval-white-fill" id="evalWhiteFill"></div>
+          <span class="eval-score-label" id="evalScoreLabel">+0.2</span>
+        </div>
+
+        <div class="board-frame">
+          <div class="board-outer" id="boardOuter">
+            <div class="chessboard" id="chessboard"></div>
+            <div class="piece-layer" id="pieceLayer"></div>
+            <svg class="arrow-layer" id="arrowLayer" viewBox="0 0 800 800" preserveAspectRatio="none"></svg>
+            <div class="board-cls-badge hidden" id="clsBadge"></div>
+            <div class="board-busy hidden" id="boardBusy" aria-hidden="true"></div>
+
+            <!-- Pawn Promotion -->
+            <div class="promo-popover hidden" id="promoPopover">
+              <div class="promo-card">
+                <div class="promo-title">选择升变棋子</div>
+                <div class="promo-grid" id="promoGrid"></div>
+                <button class="ghost-btn" id="btnCancelPromo">取消</button>
+              </div>
+            </div>
+
+            <!-- Game Over -->
+            <div class="gameover-banner hidden" id="gameOverBanner">
+              <div class="gameover-card">
+                <div class="gameover-kicker" id="gameOverKicker">对局结束</div>
+                <div class="gameover-title" id="gameOverTitle">对局结束</div>
+                <div class="gameover-sub" id="gameOverSub">白方获胜</div>
+                <div class="gameover-btns">
+                  <button class="primary-btn" id="btnBannerReview">📊 赛后复盘</button>
+                  <button class="rail-btn" id="btnBannerRematch">🔄 再战一局</button>
+                  <button class="ghost-btn" id="btnCloseBanner">查看棋盘</button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Player strip -->
+      <div class="player-bar" id="bottomPlayerBar">
+        <div class="player-ident">
+          <div class="mini-avatar-wrap user-avatar" id="bottomAvatarWrap">
+            <img id="bottomAvatarImg" class="hidden" alt="头像" />
+            <span id="bottomUserGlyph">🧑</span>
+          </div>
+          <div class="player-meta">
+            <div class="player-name-row">
+              <span class="player-name" id="bottomPlayerName">你</span>
+              <span class="opening-chip" id="openingBadge">A00 标准开局</span>
+            </div>
+            <div class="captured-row">
+              <span class="captured-icons" id="bottomCaptured"></span>
+              <span class="material-adv" id="bottomMaterialAdv"></span>
+            </div>
+          </div>
+        </div>
+        <div class="player-right">
+          <span class="turn-status" role="status">
+            <span class="turn-chip" id="turnChip">轮到你走棋</span>
+            <span class="think-chip hidden" id="aiThinkChip">思考中<b></b><b></b><b></b></span>
+          </span>
+          <button class="tool-btn" id="btnFlipBoard" title="翻转棋盘视角 (F)">⇅ 翻转</button>
+          <div class="clock-box" id="bottomClock">10:00</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ============ RIGHT: cast (subtitle on top, portrait bottom-right) ============ -->
+    <aside class="cast-panel" id="companionStage" aria-label="少女与台词">
+      <div class="cast-head">
+        <div class="cast-title">
+          <span class="companion-name" id="stageCharName">对手</span>
+          <span class="companion-band" id="stageBandName"></span>
+        </div>
+        <div class="cast-btns">
+          <button id="btnVoiceQuick" class="tiny-btn" title="角色语音开关">🔊 语音</button>
+          <button id="btnSwitchGirlQuick" class="tiny-btn">换人</button>
+        </div>
+      </div>
+
+      <div class="chat-quick-chips" aria-label="快捷提问">
+        <button class="chip-btn" data-msg="现在盘面局势怎么样？谁占优势？">🧐 现在谁占优</button>
+        <button class="chip-btn" data-msg="我刚才那一步走得怎么样？">✨ 点评我上一步</button>
+      </div>
+
+      <div class="speech-bubble" id="latestSpeechBubble">
+        <span id="latestSpeechText">既然坐到了棋盘对面，就请拿出配得上这盘棋的觉悟吧。</span>
+        <span class="speech-sub hidden" id="latestSpeechSub"></span>
+        <span class="thinking-dots hidden" id="thinkingDots">少女正在组织语言…</span>
+        <div class="subtitle-tools">
+          <div class="subtitle-history" aria-label="字幕历史">
+            <button class="subtitle-nav-btn" id="btnSubtitlePrev" type="button" title="上一段字幕" aria-label="上一段字幕">‹</button>
+            <span id="subtitlePosition">1 / 1</span>
+            <button class="subtitle-nav-btn" id="btnSubtitleNext" type="button" title="下一段字幕" aria-label="下一段字幕">›</button>
+          </div>
+          <div class="subtitle-actions">
+            <button class="subtitle-action-btn" id="btnReplaySubtitle" type="button" title="复读这句话" aria-label="复读这句话">🔁</button>
+            <button class="subtitle-action-btn" id="btnToggleJapanese" type="button" aria-expanded="false" title="展开日语字幕">日⌄</button>
+          </div>
+        </div>
+      </div>
+
+      <form class="chat-input-row cast-chat-form" id="chatForm" aria-label="与角色聊天">
+        <input type="text" id="chatInput" placeholder="边下棋边聊…" autocomplete="off" />
+        <button type="submit" class="primary-btn" id="btnSendChat" aria-label="发送">发送</button>
+      </form>
+
+      <div class="cast-portrait-zone">
+        <div id="webStage" class="hidden">
+          <canvas id="webActor" aria-label="棋局互动立绘"></canvas>
+          <span id="webActorStatus" role="status">正在准备立绘…</span>
+        </div>
+      </div>
+    </aside>
+  </main>
+
+  <!-- MODAL: New Game & Character Picker -->
+  <div class="modal-backdrop hidden" id="newGameModal">
+    <div class="modal-card wide-modal" role="dialog" aria-modal="true">
+      <div class="modal-header">
+        <h2>选择对弈少女与棋局设定</h2>
+        <button class="icon-close-btn" data-close="newGameModal" aria-label="关闭">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="band-filter-bar" id="bandFilterBar"></div>
+        <div class="char-grid" id="charPickerGrid"></div>
+
+        <div class="match-setup-panel">
+          <div class="selected-persona-detail" id="selectedPersonaDetail"></div>
+
+          <div class="costume-row hidden" id="costumeRow">
+            <label for="setupCostume">角色服装 <span id="costumeCount"></span></label>
+            <select id="setupCostume"></select>
+            <label class="costume-random">
+              <input type="checkbox" id="setupRandomCostume" />
+              随机服装
+            </label>
+            <button class="rail-btn" type="button" id="importWebModel" title="选择含一个 .model3.json 的文件夹，仅本页使用">导入模型</button>
+            <input id="webFolder" type="file" webkitdirectory multiple hidden>
+          </div>
+
+          <div class="setup-controls-row">
+            <label>
+              <span>你的执色</span>
+              <select id="setupUserColor">
+                <option value="white">♔ 执白先行</option>
+                <option value="black">♚ 执黑后行</option>
+                <option value="random">🎲 随机</option>
+              </select>
+            </label>
+
+            <label>
+              <span>棋力设定</span>
+              <select id="setupEloMode">
+                <option value="persona">🎭 少女原生实力</option>
+                <option value="600">🌱 入门陪练 600</option>
+                <option value="1000">⭐ 休闲 1000</option>
+                <option value="1350">🔥 进阶 1350</option>
+                <option value="1700">💎 强手 1700</option>
+                <option value="2100">👑 大师 2100</option>
+                <option value="2500">⚡ 特级大师 2500</option>
+              </select>
+            </label>
+
+            <label>
+              <span>时间控制</span>
+              <select id="setupTimeControl">
+                <option value="rapid_10_0" selected>⏱️ 10 分钟</option>
+                <option value="rapid_15_10">⏱️ 15 分钟 + 10 秒</option>
+                <option value="blitz_5_0">⚡ 5 分钟</option>
+                <option value="blitz_3_2">⚡ 3 分钟 + 2 秒</option>
+                <option value="bullet_1_0">🚀 1 分钟</option>
+                <option value="unlimited">♾️ 不限时</option>
+              </select>
+            </label>
+
+            <label>
+              <span>少女主动点评</span>
+              <select id="setupCommentaryMode">
+                <option value="smart" selected>✨ 关键时刻才开口</option>
+                <option value="every_turn">💬 每一步都点评</option>
+                <option value="quiet">🤫 安静下棋</option>
+              </select>
+            </label>
+          </div>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button class="rail-btn" data-close="newGameModal">取消</button>
+        <button class="primary-btn" id="btnConfirmStartGame">♟️ 开始对弈</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL: LLM / TTS Settings -->
+  <div class="modal-backdrop hidden" id="llmModal">
+    <div class="modal-card" role="dialog" aria-modal="true">
+      <div class="modal-header">
+        <h2>AI 少女大模型与语音配置</h2>
+        <button class="icon-close-btn" data-close="llmModal" aria-label="关闭">✕</button>
+      </div>
+      <div class="modal-body">
+        <p class="modal-tip">
+          配置仅保存在本机。未配置大模型时使用内置棋手台词。
+        </p>
+        <div class="preset-chips" id="llmPresetChips"></div>
+
+        <div class="form-stack">
+          <label>
+            <span>API 接口地址（OpenAI 兼容）</span>
+            <input type="text" id="inpLlmUrl" placeholder="https://api.deepseek.com/v1/chat/completions" />
+          </label>
+          <label>
+            <span>API Key <small id="savedKeyHint"></small></span>
+            <input type="password" id="inpLlmKey" placeholder="sk-...（留空则保持已保存的 Key）" />
+          </label>
+          <label>
+            <span>模型名称</span>
+            <input type="text" id="inpLlmModel" placeholder="deepseek-chat / gpt-4o-mini / gemini-2.5-flash" />
+          </label>
+          <div class="two-col-form">
+            <label>
+              <span>接口协议</span>
+              <select id="inpLlmMode">
+                <option value="chat_completions">Chat Completions（推荐）</option>
+                <option value="responses">OpenAI Responses</option>
+              </select>
+            </label>
+            <label>
+              <span>她怎么称呼你</span>
+              <input type="text" id="inpUserName" placeholder="例如：制作人 / 棋友名字" />
+            </label>
+          </div>
+
+          <div class="form-divider"></div>
+          <div class="form-section-title">🔊 硅基流动在线声优克隆</div>
+          <p class="modal-tip compact">
+            设置云端语音密钥后，在顶栏「声音」中切换语言、调整音量和语速。
+          </p>
+          <div class="two-col-form">
+            <label>
+              <span>硅基流动 API Key <small id="savedSfKeyHint"></small></span>
+              <input type="password" id="inpSfTtsKey" placeholder="sk-...（留空保持已保存）" />
+            </label>
+            <label>
+              <span>语音模型</span>
+              <select id="inpSfTtsModel">
+                <option value="FunAudioLLM/CosyVoice2-0.5B">CosyVoice2-0.5B（推荐）</option>
+                <option value="IndexTeam/IndexTTS-2">IndexTTS-2（高表现力）</option>
+                <option value="fishaudio/fish-speech-1.5">fish-speech-1.5</option>
+              </select>
+            </label>
+          </div>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button class="rail-btn" data-close="llmModal">关闭</button>
+        <button class="primary-btn" id="btnSaveLlmSettings">💾 保存并生效</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL: Voice & Sound -->
+  <div class="modal-backdrop hidden" id="voiceModal">
+    <div class="modal-card voice-card" role="dialog" aria-modal="true">
+      <div class="modal-header">
+        <h2>声音设置</h2>
+        <button class="icon-close-btn" data-close="voiceModal" aria-label="关闭">✕</button>
+      </div>
+      <div class="modal-body">
+        <p class="modal-tip compact" id="voiceKeyHint"></p>
+
+        <div class="voice-row">
+          <div class="voice-label">
+            <b>角色语音</b>
+            <span>她点评时用克隆声优说话</span>
+          </div>
+          <label class="switch">
+            <input type="checkbox" id="chkVoiceEnabled" />
+            <span class="switch-track"></span>
+          </label>
+        </div>
+
+        <div class="voice-row">
+          <label class="voice-label" for="selVoiceProvider"><b>语音引擎</b></label>
+          <select id="selVoiceProvider">
+            <option value="cloud">云端 · 硅基流动</option>
+            <option value="local">本地 · Qwen3-TTS 0.6B</option>
+          </select>
+        </div>
+        <div class="voice-row">
+          <div class="voice-label">
+            <b>语音语言</b>
+            <span>声优素材是日语，日语最自然</span>
+          </div>
+          <select id="selVoiceLanguage">
+            <option value="Japanese">日语（推荐）</option>
+            <option value="Chinese">中文</option>
+          </select>
+        </div>
+
+        <div class="voice-row">
+          <div class="voice-label">
+            <b>语音音量</b>
+            <span id="lblVoiceVolume">90%</span>
+          </div>
+          <input type="range" id="rngVoiceVolume" min="0" max="100" step="5" />
+        </div>
+
+        <div class="voice-row">
+          <div class="voice-label">
+            <b>语速</b>
+            <span id="lblVoiceSpeed">1.0×</span>
+          </div>
+          <input type="range" id="rngVoiceSpeed" min="0.7" max="1.5" step="0.05" />
+        </div>
+
+        <div class="voice-row">
+          <div class="voice-label">
+            <b>落子音效</b>
+            <span id="lblSfxVolume">80%</span>
+          </div>
+          <input type="range" id="rngSfxVolume" min="0" max="100" step="5" />
+        </div>
+
+        <div class="voice-row">
+          <div class="voice-label">
+            <b>台词生成</b>
+            <span>关闭大模型思考可让台词更快、不被截断</span>
+          </div>
+          <label class="switch">
+            <input type="checkbox" id="chkLlmFast" />
+            <span class="switch-track"></span>
+          </label>
+        </div>
+
+        <div class="voice-sample">
+          <button type="button" class="rail-btn" id="btnVoiceSample">🎧 试听当前少女</button>
+          <span class="voice-sample-text" id="voiceSampleText"></span>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button class="rail-btn" data-close="voiceModal">关闭</button>
+        <button class="primary-btn" id="btnSaveVoiceSettings">💾 保存</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL: PGN / FEN -->
+  <div class="modal-backdrop hidden" id="pgnModal">
+    <div class="modal-card" role="dialog" aria-modal="true">
+      <div class="modal-header">
+        <h2>PGN 棋谱 / FEN 局面</h2>
+        <button class="icon-close-btn" data-close="pgnModal" aria-label="关闭">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="form-stack">
+          <label>
+            <span>当前局面 FEN</span>
+            <input type="text" id="txtCurrentFen" readonly />
+          </label>
+          <label>
+            <span>完整 PGN（也可以粘贴 Chess.com / Lichess 的棋谱，让少女陪你复盘）</span>
+            <textarea id="txtPgnArea" rows="9"></textarea>
+          </label>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button class="rail-btn" id="btnCopyPgn">📄 复制 PGN</button>
+        <button class="primary-btn" id="btnImportPgn">📥 导入到棋盘</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL: Confirm -->
+  <div class="modal-backdrop hidden" id="confirmModal">
+    <div class="modal-card confirm-card" role="alertdialog" aria-modal="true">
+      <div class="modal-header">
+        <h2 id="confirmTitle">确认</h2>
+      </div>
+      <div class="modal-body">
+        <p class="confirm-text" id="confirmText"></p>
+      </div>
+      <div class="modal-footer">
+        <button class="rail-btn" id="btnConfirmCancel">取消</button>
+        <button class="primary-btn" id="btnConfirmOk">确定</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Toasts -->
+  <div class="toast-stack" id="toastStack" aria-live="polite"></div>
+
+  <script src="/pieces.js"></script>
+  <script src="/app.js"></script>
+</body>
+</html>

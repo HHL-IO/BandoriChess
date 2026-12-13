@@ -1,0 +1,13 @@
+AGENTS.md
+MIGRATION.md
+private/
+.runtime/
+.venv/
+__pycache__/
+*.py[cod]
+*.db*
+*.zip
+config.json
+.env*
+*.log
+node_modules/

@@ -1,0 +1,487 @@
+"""Local Threading HTTP Server for Bandori Chess Arena (zero extra web framework bloat)."""
+from __future__ import annotations
+
+import base64
+import io
+import wave
+from bandori_chess.local_voice import LocalVoice, on_battery
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import mimetypes
+import os
+from pathlib import Path
+import re
+from typing import Any
+from urllib.parse import parse_qs, unquote, urlparse
+from bandori_chess.game_session import ChessGameSession
+from bandori_chess.personas import PersonaCatalog
+from bandori_chess.review_engine import ChessEngineService
+from bandori_chess.companion import Companion
+from bandori_chess.tts import SiliconFlowVoiceCloner
+from bandori_chess.web_models import WebModels
+
+
+STATIC_DIR = Path(__file__).resolve().parent / "static"
+WEB_STAGE_DIR = STATIC_DIR.parents[1] / "web_stage" / "public"
+
+# MPEG audio bitrate table (kbps), keyed by (version, layer) then bitrate index.
+# Correct MPEG-1 Layer III is index 12 -> 256 kbps; MPEG-2/2.5 Layer III tops out at
+# 160 kbps and uses a *different* table than MPEG-1 -- mixing the two silently
+# produced a wrong duration, so both are spelled out explicitly here.
+_MP3_BITRATES = {
+    # MPEG-1
+    (1, 1): (0, 32, 64, 96, 128, 160, 192, 224, 256, 288, 320, 352, 384, 416, 448),
+    (1, 2): (0, 32, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384),
+    (1, 3): (0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320),
+    # MPEG-2 / 2.5 (Layer I and II share one table, Layer III has its own)
+    (2, 1): (0, 32, 48, 56, 64, 80, 96, 112, 128, 144, 160, 176, 192, 224, 256),
+    (2, 2): (0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160),
+    (2, 3): (0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160),
+}
+_MP3_SAMPLE_RATES = {
+    1: (44100, 48000, 32000),
+    2: (22050, 24000, 16000),
+    25: (11025, 12000, 8000),
+}
+
+
+def estimate_mp3_duration(data: bytes) -> float:
+    """Best-effort duration in seconds for a CBR/VBR mp3 payload.
+
+    Walks past an ID3v2 tag, finds the first valid frame header, then either reads the
+    Xing/Info frame count (VBR) or divides the remaining bytes by the constant bitrate.
+    Returns 0.0 when nothing can be determined, in which case callers fall back to a
+    character-count estimate.
+    """
+    try:
+        buf = data or b""
+        size = len(buf)
+        pos = 0
+        # Skip ID3v2 tag: header is 10 bytes with a 4-byte synchsafe size.
+        while pos + 10 <= size and buf[pos : pos + 3] == b"ID3":
+            tag_size = (
+                (buf[pos + 6] & 0x7F) << 21
+                | (buf[pos + 7] & 0x7F) << 14
+                | (buf[pos + 8] & 0x7F) << 7
+                | (buf[pos + 9] & 0x7F)
+            )
+            pos += 10 + tag_size + (10 if buf[pos + 5] & 0x10 else 0)
+        header = None
+        while pos + 4 <= size:
+            if buf[pos] == 0xFF and (buf[pos + 1] & 0xE0) == 0xE0:
+                b1, b2, b3 = buf[pos + 1], buf[pos + 2], buf[pos + 3]
+                ver_bits = (b1 >> 3) & 0x03
+                layer_bits = (b1 >> 1) & 0x03
+                if ver_bits != 1 and layer_bits != 0:  # reserved values
+                    header = (pos, ver_bits, layer_bits, b2, b3)
+                    break
+            pos += 1
+        if header is None:
+            return 0.0
+        fpos, ver_bits, layer_bits, b2, b3 = header
+        version = {0: 25, 2: 2, 3: 1}.get(ver_bits, 1)
+        layer = 4 - layer_bits  # 1 -> Layer III, 2 -> Layer II, 3 -> Layer I
+        bitrate_index = (b2 >> 4) & 0x0F
+        sample_index = (b2 >> 2) & 0x03
+        if bitrate_index in (0, 15):
+            return 0.0
+        table = _MP3_BITRATES.get((1 if version == 1 else 2, layer))
+        if not table or bitrate_index >= len(table):
+            return 0.0
+        bitrate = table[bitrate_index] * 1000
+        sample_rate = _MP3_SAMPLE_RATES.get(version, (44100,))[min(sample_index, 2)]
+        if bitrate <= 0 or sample_rate <= 0:
+            return 0.0
+        # Xing/Info header: 4-byte frame count at a fixed offset inside the frame.
+        # MPEG-1 Layer III has 17 side-info bytes, MPEG-2/2.5 Layer III has 9.
+        side_info = 17 if (version == 1 and layer == 3) else 9 if layer == 3 else 0
+        xing_at = fpos + 4 + side_info
+        if buf[xing_at : xing_at + 4] in (b"Xing", b"Info") and xing_at + 12 <= size:
+            frames = int.from_bytes(buf[xing_at + 8 : xing_at + 12], "big")
+            # MPEG-2/2.5 Layer III halves the samples per frame (576, not 1152).
+            if layer == 3:
+                samples_per_frame = 1152 if version == 1 else 576
+            elif layer == 2:
+                samples_per_frame = 1152
+            else:
+                samples_per_frame = 384
+            if frames > 0:
+                return frames * samples_per_frame / sample_rate
+        # Constant bitrate: subtract tags at the tail is not worth it for our precision.
+        return max(0.0, (size - fpos) * 8 / bitrate)
+    except Exception:
+        return 0.0
+
+
+class BandoriChessApp:
+    def __init__(self, project_root: Path, *, runtime: Path | None = None, config_path: Path | None = None):
+        assets = project_root / "private"
+        runtime = runtime or project_root / ".runtime"
+        config_path = config_path or assets / "config.json"
+        roster = assets / "players.json"
+        profiles = json.loads(roster.read_text("utf-8")) if roster.is_file() else []
+        players = {p["character"] for p in profiles if re.fullmatch(r"[a-z0-9_]+", p["character"])}
+        self.web_models = WebModels(assets, players)
+        self.catalog = PersonaCatalog(assets, profiles, self.web_models.outfits)
+        self.bridge = Companion(self.catalog, config_path, runtime)
+        self.tts_cloner = SiliconFlowVoiceCloner(assets, config_path, runtime)
+        self.local_voice = LocalVoice()
+        self.engine = ChessEngineService(assets)
+        try:
+            self.session = ChessGameSession(self.catalog, self.engine, self.bridge)
+        except BaseException:
+            self.close()
+            raise
+
+    def close(self):
+        self.web_models.close()
+        self.engine.close()
+        self.tts_cloner.close()
+        self.local_voice.close()
+
+
+def create_http_server(
+    app: BandoriChessApp,
+    host: str = "127.0.0.1",
+    port: int = 18484,
+) -> ThreadingHTTPServer:
+    class Handler(BaseHTTPRequestHandler):
+        server_version = "BandoriChess/1.0"
+
+        def log_message(self, fmt: str, *args: Any) -> None:
+            # Keep console clean unless debug env is set
+            return
+
+        def _send_json(self, payload: Any, status: int = 200) -> None:
+            raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def _send_bytes(self, data: bytes, content_type: str, cache: bool = False) -> None:
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "public, max-age=3600" if cache else "no-cache")
+            self.end_headers()
+            self.wfile.write(data)
+
+        def _read_json_body(self) -> dict[str, Any]:
+            length = int(self.headers.get("Content-Length", "0") or "0")
+            if length <= 0:
+                return {}
+            raw = self.rfile.read(length).decode("utf-8", errors="replace")
+            data = json.loads(raw) if raw.strip() else {}
+            return data if isinstance(data, dict) else {}
+
+        def do_GET(self) -> None:
+            parsed = urlparse(self.path)
+            path = unquote(parsed.path)
+            query = parse_qs(parsed.query)
+
+            try:
+                if path == "/api/health":
+                    self._send_json({
+                        "ok": True,
+                        "engine": app.engine.engine_name,
+                        "has_stockfish": app.engine.has_stockfish,
+                        "pid": os.getpid(),
+                        "app": "bandori-chess-web",
+                    })
+                    return
+
+                if path == "/api/state":
+                    self._send_json({"ok": True, "state": app.session.serialize_state(),
+                                     "web_outfits": app.web_models.outfits})
+                    return
+
+                if path.startswith("/web-models/"):
+                    data = app.web_models.read(path.removeprefix("/web-models/"))
+                    if data is None:
+                        self.send_error(404)
+                    else:
+                        mime, _ = mimetypes.guess_type(path)
+                        self._send_bytes(data, mime or "application/octet-stream")
+                    return
+
+                if path == "/api/characters":
+                    self._send_json({
+                        "ok": True,
+                        "bands": app.catalog.list_bands(),
+                        "characters": app.catalog.list_all(),
+                    })
+                    return
+
+                if path == "/api/llm/settings":
+                    self._send_json({"ok": True, "settings": app.bridge.get_llm_settings_public()})
+                    return
+
+                if path.startswith("/api/avatar/"):
+                    character = path.rsplit("/", 1)[-1].strip()
+                    app.catalog.get(character)
+                    portrait = app.catalog.assets / "portraits" / f"{character}.png"
+                    if portrait.is_file():
+                        self._send_bytes(portrait.read_bytes(), "image/png", cache=True)
+                        return
+                    action = (query.get("action") or ["smile"])[0]
+                    svg_bytes = render_character_avatar_svg(app, character, action)
+                    self._send_bytes(svg_bytes, "image/svg+xml; charset=utf-8", cache=False)
+                    return
+
+                # Serve static frontend files
+                rel = "index.html" if path in ("/", "") else path.lstrip("/")
+                base = STATIC_DIR
+                if rel.startswith("web-stage/"):
+                    base, rel = WEB_STAGE_DIR, rel.removeprefix("web-stage/")
+                candidate = (base / rel).resolve()
+                if not candidate.is_relative_to(base.resolve()) or not candidate.is_file():
+                    self.send_error(HTTPStatus.NOT_FOUND)
+                    return
+                ctype, _ = mimetypes.guess_type(str(candidate))
+                if candidate.suffix == ".js":
+                    ctype = "application/javascript; charset=utf-8"
+                elif candidate.suffix == ".css":
+                    ctype = "text/css; charset=utf-8"
+                elif candidate.suffix == ".html":
+                    ctype = "text/html; charset=utf-8"
+                elif candidate.suffix == ".svg":
+                    ctype = "image/svg+xml"
+                self._send_bytes(candidate.read_bytes(), ctype or "application/octet-stream")
+            except ValueError:
+                self.send_error(404)
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                return
+            except Exception:
+                self._send_json({"ok": False, "error": "读取失败"}, status=500)
+
+        def do_POST(self) -> None:
+            parsed = urlparse(self.path)
+            path = unquote(parsed.path)
+            try:
+                if self.headers.get_content_type() != "application/json":
+                    self.send_error(415)
+                    return
+                body = self._read_json_body()
+
+                if path == "/api/game/new":
+                    state = app.session.new_game(
+                        character=str(body.get("character") or app.session.character),
+                        costume=str(body.get("costume") or ""),
+                        random_costume=body.get("random_costume") is True,
+                        user_color=str(body.get("user_color") or "white"),
+                        custom_elo=body.get("custom_elo"),
+                        time_control=str(body.get("time_control") or "rapid_10_0"),
+                        commentary_mode=str(body.get("commentary_mode") or "smart"),
+                        start_fen=str(body.get("start_fen") or ""),
+                    )
+                    self._send_json({"ok": True, "state": state})
+                    return
+
+                if path == "/api/game/move":
+                    state = app.session.play_user_move(
+                        from_sq=str(body.get("from") or ""),
+                        to_sq=str(body.get("to") or ""),
+                        promotion=str(body.get("promotion") or ""),
+                    )
+                    self._send_json({"ok": True, "state": state})
+                    return
+
+                if path == "/api/game/commentary":
+                    msg = app.session.flush_pending_commentary()
+                    self._send_json({
+                        "ok": True,
+                        "message": msg,
+                        "relationship": app.bridge.get_relationship_snapshot(app.session.character),
+                    })
+                    return
+
+                if path == "/api/game/chat":
+                    msg = app.session.chat_with_girl(str(body.get("text") or ""))
+                    self._send_json({
+                        "ok": True,
+                        "message": msg,
+                        "relationship": app.bridge.get_relationship_snapshot(app.session.character),
+                    })
+                    return
+
+                if path == "/api/game/review":
+                    review = app.session.run_game_review()
+                    self._send_json({
+                        "ok": True,
+                        "review": review,
+                        "state": app.session.serialize_state(),
+                    })
+                    return
+
+                if path == "/api/game/coach_move":
+                    msg = app.session.coach_explain_ply(int(body.get("ply") or 1))
+                    self._send_json({
+                        "ok": True,
+                        "message": msg,
+                        "relationship": app.bridge.get_relationship_snapshot(app.session.character),
+                    })
+                    return
+
+                if path == "/api/game/hint":
+                    hint = app.session.request_hint()
+                    self._send_json({"ok": True, **hint})
+                    return
+
+                if path == "/api/game/takeback":
+                    state = app.session.takeback()
+                    self._send_json({"ok": True, "state": state})
+                    return
+
+                if path == "/api/game/retry_ply":
+                    state = app.session.retry_from_ply(int(body.get("ply") or 1))
+                    self._send_json({"ok": True, "state": state})
+                    return
+
+                if path == "/api/game/resign":
+                    state = app.session.resign()
+                    self._send_json({"ok": True, "state": state})
+                    return
+
+                if path == "/api/game/offer_draw":
+                    state = app.session.offer_draw()
+                    self._send_json({"ok": True, "state": state})
+                    return
+
+                if path == "/api/game/import_pgn":
+                    state = app.session.import_pgn_or_fen(str(body.get("pgn") or ""))
+                    self._send_json({"ok": True, "state": state})
+                    return
+
+                if path == "/api/llm/settings":
+                    settings = app.bridge.save_llm_settings(body)
+                    self._send_json({"ok": True, "settings": settings})
+                    return
+
+                if path in ("/api/tts/speak", "/api/voice/sample", "/api/voice/prewarm"):
+                    character = str(body.get("character") or app.session.character).strip()
+                    app.catalog.get(character)
+                    voice_cfg = app.bridge.get_voice_settings_public()
+                    local = voice_cfg['provider'] == 'local'
+                    if path == "/api/voice/prewarm":
+                        ready = False if local else app.tts_cloner.prewarm_voice(character)
+                        self._send_json({"ok": True, "ready": ready})
+                        return
+                    if local and on_battery():
+                        self._send_json({'error': '请接通电源后再使用本地语音'}, HTTPStatus.SERVICE_UNAVAILABLE)
+                        return
+                    language = voice_cfg['language']
+                    if path == "/api/voice/sample":
+                        language = str(body.get("language") or voice_cfg["language"])
+                        if local:
+                            text = '轮到你了，下一步打算怎么走？' if language == 'Chinese' else 'あなたの番だよ。次はどうする？'
+                        else:
+                            text = app.bridge.generate_speech_sample(character, language)
+                    else:
+                        text = str(body.get("text") or "").strip()
+                    timing = {}
+                    if local:
+                        if not re.fullmatch(r'[a-z0-9_]+', character):
+                            raise ValueError('无效角色')
+                        _, reference, transcript = app.tts_cloner._find_ref_audio(character)
+                        audio = app.local_voice.synthesize(text, 'Chinese' if language == 'Chinese' else 'Japanese',
+                                                           reference, transcript)
+                        timing['source'] = 'local'
+                        with wave.open(io.BytesIO(audio)) as wav:
+                            duration = wav.getnframes() / wav.getframerate()
+                    else:
+                        audio = app.tts_cloner.synthesize(text, character=character, response_format="mp3",
+                                                          speed=float(voice_cfg["speed"]), timing=timing)
+                        duration = estimate_mp3_duration(audio)
+                    self.send_response(HTTPStatus.OK)
+                    self.send_header("Content-Type", "audio/wav" if local else "audio/mpeg")
+                    self.send_header("Content-Length", str(len(audio)))
+                    self.send_header("Cache-Control", "no-store")
+                    # Let the page sync the typewriter cursor and the mouth animation to
+                    # the real speech length instead of guessing from character counts.
+                    self.send_header("X-Audio-Duration", f"{duration:.3f}")
+                    self.send_header("X-Audio-Source", timing.get('source', 'unknown'))
+                    self.send_header("X-Speech-Text", base64.b64encode(text.encode("utf-8")).decode("ascii"))
+                    self.end_headers()
+                    self.wfile.write(audio)
+                    return
+
+                if path == "/api/voice/settings":
+                    settings = app.bridge.save_voice_settings(body)
+                    if settings['provider'] != 'local' or not settings['enabled']:
+                        app.local_voice.close()
+                    self._send_json({"ok": True, "voice": settings})
+                    return
+
+                self._send_json({"ok": False, "error": f"Unknown endpoint: {path}"}, status=404)
+            except ValueError as exc:
+                self._send_json({"ok": False, "error": str(exc)}, status=400)
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                # The client (browser/Playwright) closed the socket while we were
+                # replying. Trying to send a 500 here only produces a second traceback.
+                return
+            except Exception as exc:
+                self._send_json({"ok": False, "error": str(exc)}, status=500)
+
+    return ThreadingHTTPServer((host, port), Handler)
+
+
+def render_character_avatar_svg(app: BandoriChessApp, character: str, action: str = "smile") -> bytes:
+    """Render a crisp anime-themed portrait avatar card with dynamic expression overlay & band theme."""
+
+    persona = app.catalog.get(character)
+    color = persona.accent_color
+    name = persona.display_name
+
+    expr_map = {
+        "smile": ("◠", "◠", "◡", "✨"),
+        "gattsu": ("≧", "≦", "▽", "⭐"),
+        "jaan": ("★", "★", "▽", "🎵"),
+        "wink": ("◠", "−", "◡", "♪"),
+        "surprised": ("◯", "◯", "△", "❗"),
+        "kandou": ("◕", "◕", "◡", "💖"),
+        "thinking": ("◔", "◔", "～", "💭"),
+        "eeto": ("◔", "◔", "～", "💭"),
+        "nf": ("◔", "◔", "—", "💭"),
+        "serious": ("▬", "▬", "—", "♟️"),
+        "kime": ("◢", "◣", "◡", "⚡"),
+        "angry": ("◣", "◢", "︵", "💢"),
+        "pui": ("◣", "◢", "︿", "💢"),
+        "shame": ("＞", "＜", "﹏", "⁄⁄"),
+        "odoodo": ("⊙", "⊙", "﹏", "💦"),
+        "sigh": ("−", "−", "︵", "💨"),
+        "ando": ("◡", "◡", "‿", "🍀"),
+        "niya": ("◔", "‿", "ω", "🐾"),
+        "nekodere": ("◕", "◕", "ω", "🐱"),
+        "sing": ("◠", "◠", "○", "🎶"),
+    }
+    el, er, mouth, badge = expr_map.get(action.lower(), ("◕", "◕", "◡", "♟️"))
+
+    svg = f"""<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 180 180" width="180" height="180">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="{color}" stop-opacity="0.95"/>
+      <stop offset="100%" stop-color="#1e2029" stop-opacity="0.98"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="50%" cy="38%" r="55%">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.26"/>
+      <stop offset="100%" stop-color="{color}" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <rect width="180" height="180" rx="22" fill="url(#bg)"/>
+  <circle cx="90" cy="76" r="68" fill="url(#glow)"/>
+  <circle cx="90" cy="84" r="46" fill="#fff7f2" stroke="{color}" stroke-width="3.5"/>
+  <path d="M44,78 C44,42 136,42 136,78 C132,58 112,50 90,52 C68,50 48,58 44,78 Z" fill="{color}" opacity="0.88"/>
+  <ellipse cx="66" cy="94" rx="7" ry="4" fill="#ff8fa3" opacity="0.52"/>
+  <ellipse cx="114" cy="94" rx="7" ry="4" fill="#ff8fa3" opacity="0.52"/>
+  <text x="71" y="88" font-family="Segoe UI Symbol, sans-serif" font-size="16" font-weight="bold" text-anchor="middle" fill="#252631">{el}</text>
+  <text x="109" y="88" font-family="Segoe UI Symbol, sans-serif" font-size="16" font-weight="bold" text-anchor="middle" fill="#252631">{er}</text>
+  <text x="90" y="108" font-family="Segoe UI Symbol, sans-serif" font-size="15" font-weight="bold" text-anchor="middle" fill="#c85a70">{mouth}</text>
+  <text x="148" y="42" font-family="Segoe UI Emoji, sans-serif" font-size="24" text-anchor="middle">{badge}</text>
+  <rect x="18" y="140" width="144" height="26" rx="13" fill="rgba(18,19,26,0.76)"/>
+  <text x="90" y="158" font-family="Microsoft YaHei, PingFang SC, sans-serif" font-size="13" font-weight="700" text-anchor="middle" fill="#f5f7ff">{name}</text>
+</svg>"""
+    return svg.encode("utf-8")
