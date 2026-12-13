@@ -1,20 +1,62 @@
-# Bandori Chess
+<div align="center">
 
-在浏览器中与会观察棋盘、说话、做动作的 Live2D 棋手对弈。Python 负责棋局、引擎、台词与语音；浏览器直接渲染 WebGL2 立绘，并按音频播放时间驱动口型。仅监听本机，所有浏览器标签共享一局。
+<img src="docs/banner.svg" alt="Bandori Chess Banner" width="100%" />
 
-## 在这台电脑上运行
+<br />
 
-双击 `start.bat`，打开 `http://127.0.0.1:18484/`。再次双击会复用独立版服务。结束服务在启动窗口中按 Ctrl+C；重要棋局请先导出 PGN，重启服务不会保留当前对局。
+[![Python 3.13+](https://img.shields.io/badge/Python-3.13%2B-3776AB?style=flat-square&logo=python&logoColor=white)](#🚀-快速开始)
+[![WebGL2 Live2D](https://img.shields.io/badge/Stage-WebGL2%20Cubism%20.moc3-9684ed?style=flat-square)](#✨-核心特性)
+[![Chess Engine](https://img.shields.io/badge/Engine-Stockfish%20UCI%20%2B%20Fallback-7cb556?style=flat-square)](#✨-核心特性)
+[![Zero Bloat](https://img.shields.io/badge/Backend-Zero%20Web%20Framework-f6b94b?style=flat-square)](#🎬-演出与并发架构)
+[![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg?style=flat-square)](LICENSE)
 
-点「新对局」选棋手，选择服装或勾选「随机服装」。随机服装每局抽一次，刷新保留，再战重新抽取，可能抽中相同的服装。只有一套服装时不提供随机。导入本地模型是当前页面的临时替换，刷新后回到该棋手的内置服装。
+**在浏览器中与会观察棋盘、随局势变换神情、按音频实时对口型的 Live2D 棋手对弈**
 
-棋手会在走子时看向棋盘，在对话中按语气切换动作。例如先思考，再微笑着回应。开启语音时，动作会优先在句中停顿处切换；静音时也能看到动作和表情。
+[✨ 核心特性](#✨-核心特性) · [🖼️ 界面预览](#🖼️-界面预览) · [🚀 快速开始](#🚀-快速开始) · [🎬 演出与并发架构](#🎬-演出与并发架构) · [📦 本地资源约定](#📦-本地资源约定) · [⚖️ 许可与免责声明](#⚖️-许可与免责声明)
 
-将军、妙手、连续失误和局势逆转都会影响对手的神情。不同棋风的棋手可能迎战，也可能先稳住阵脚。对话结束后表情会保留一会儿，随后几个平静回合逐渐放松。安静模式下也有这些反应。悔棋会恢复当时的棋局情绪，新开一局会重置；好感和信任另行保存。
+</div>
 
-## 从纯源码启动
+---
 
-使用 Python 3.13 和支持 WebGL2 的浏览器。在本目录中创建虚拟环境，然后用该环境安装 `requirements.txt`：
+## 🖼️ 界面预览
+
+> 开箱即带原创演示棋手 **「小凛」**（`web_stage/public/lin/`）与内置简易引擎，支持 **经典绿 / 胡桃木 / 冰川蓝 / Roselia 紫 / MyGO 蓝** 五套棋盘主题实时切换。
+
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/arena-live.png" alt="实时对弈与 Live2D 舞台" width="100%" />
+      <br />
+      <sub><b>⚔️ 实时对弈室</b> · 棋局情绪感知、着法即时评级、好感与信任关系条、WebGL2 半身立绘互动</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/review-panel.png" alt="赛后确定性深度复盘" width="100%" />
+      <br />
+      <sub><b>📊 赛后深度复盘</b> · 双方准确度与表现分、可交互胜率曲线、十级着法统计与错招一键重下</sub>
+    </td>
+  </tr>
+</table>
+
+---
+
+## ✨ 核心特性
+
+| 模块 | 亮点说明 |
+| :--- | :--- |
+| **🎭 棋局情绪与余韵**<br>`table_mood.py` | 将军、妙手、连续失误与胜率逆转会实时改变对手神情；不同棋风（锐利迎战或稳健控盘）对同一局面反应各异。对话结束后保留柔和待机表情并跨回合自然衰减，**安静模式**与**悔棋回退**同样精确还原当时情绪。 |
+| **💃 双动作编排与视线**<br>`web_actor.js` | 单句台词支持前导与收尾双动作（如先思考再微笑 `[thinking][smile]`），开启语音时优先在句中低音量停顿处平滑切动作；走子与长句期间自动在**棋盘**与**玩家**之间切换注视焦点。 |
+| **🎙️ 25Hz 音频口型与双语音**<br>`tts.py` · `local_voice.py` | 浏览器基于播放器实时 `currentTime`（25 采样点/秒）驱动唇形开合，暂停、拖动、换人与重开即时闭口不串音。默认支持**云端语音克隆预热与缓存**，亦可选配本机 CUDA **Qwen3-TTS 0.6B** 离线合成。 |
+| **📊 确定性复盘与教练讲解**<br>`review_engine.py` | 固定搜索深度、单线程与清哈希保证同一份 PGN 多次复盘评分 100% 可复现；涵盖 `!! 妙手` 到 `?? 漏着` 十类评级、开/中/残局分段准确度，支持点击任意步**请对手讲解**或**回退重下**（绝不误换执色）。 |
+| **👗 按需衣柜与本地热导入**<br>`web_models.py` | 自动索引本地模型包中带表情与动作的 `.moc3` 服装，按局流式读取选中服装而不全量解压；支持「每局随机换装」（刷新保留、再战重抽），也可在网页内直接临时导入本地单个模型文件夹。 |
+| **⚡ 零框架阻塞隔离架构**<br>`server.py` · `game_session.py` | Python 后端仅依赖 `chess` 与 `requests`，不依赖桌宠、Qt、Rust 或 Node。落子与大模型点评异步并行，演出绝不阻塞走棋；棋局版本号 `_revision` 与前端播放序号严格拦截过期回复篡改新局或关系存档。 |
+
+---
+
+## 🚀 快速开始
+
+### 1. 从纯源码启动（开箱即玩）
+
+需要 **Python 3.13** 和支持 **WebGL2** 的现代浏览器（Chrome / Edge / Firefox）。在本目录创建虚拟环境并安装依赖：
 
 ```powershell
 py -3.13 -m venv .venv
@@ -22,28 +64,111 @@ py -3.13 -m venv .venv
 .\.venv\Scripts\python.exe -B -X utf8 play.py
 ```
 
-不需要桌宠、Qt、Rust 或 Node。没有私有资源时使用原创示例棋手小凛和内置简易引擎。可将 Stockfish 放到 `private/vendor/stockfish/stockfish.exe`，也可以用 `BANDORI_CHESS_STOCKFISH` 指定可执行文件。未配置大模型时使用内置台词。使用「AI 配置」保存自己的服务地址和密钥，「声音」调整云端语音。
+Windows 下配置好 `.venv` 后，日常直接双击 [`start.bat`](start.bat) 即可启动并打开 `http://127.0.0.1:18484/`（再次双击会自动复用已运行的服务；在终端按 `Ctrl+C` 退出）。
 
-## 本地资源约定
+### 2. 可选增强配置
 
-- `private/players.json`：棋手数组，字段见 `bandori_chess/personas.py` 的 `ChessPersona`。每项至少包含 `character`（小写字母、数字或下划线）、`display_name`、`band_id`、`band_name`、`elo`、`style_title`、`style_summary`、`accent_color`。
-- `private/model_New.zip`：本机模型包。按 `model/<角色>/adv_live2d_*/<名称>.model3.json` 建索引，仅选择具备动作和表情的 `.moc3` 剧情模型，`tomori` 对应棋手 `tomorin`。只展示与棋手表匹配的角色，按需读取选中服装。只有单个模型文件夹时，可直接在新对局中「导入模型」。
-- `private/characters/<角色>/soul.md`、`profile.md`：可选人设；`private/portraits/<角色>.png`：可选头像。`tools/portraits.py` 用本地浏览器再生成头像。
-- `private/audio_reference/<角色>.mp3` 和同目录 `dialog.json`（角色 ID 到文本的映射）：语音克隆参考音频与台本。云端语音启用预热时会将参考录音和文本提交给配置的语音服务；大模型请求包含人设、对话和棋局信息。
-- 可选本地语音（实验特性）：默认使用云端语音；若在本机放置 `private/Qwen3-TTS-12Hz-0.6B-Base` 权重并在 `.runtime/qwen-env` 配置具备 CUDA 与 `qwen_tts` 的独立 Python 环境，可在「声音设置」中切换至本地 Qwen3-TTS 0.6B 离线合成（Windows 笔记本需接通电源）。
-- `private/config.json` 保存本机设置，包括服务密钥。`.runtime/chess.db` 保存独立关系进度；其他运行缓存可重建。两处均不随源码分发。
+- **接入 Stockfish 强引擎**：未安装外部引擎时使用内置 Python 简易引擎；将 Stockfish 可执行文件放到 `private/vendor/stockfish/stockfish.exe`，或设置环境变量 `BANDORI_CHESS_STOCKFISH` 指向可执行文件，即可解锁高水平棋风模拟与深度复盘。
+- **配置大模型与语音**：未配置大模型时自动使用角色内置离线台词；点击页面右上角 **「🔑 AI 配置」** 可接入兼容接口自定义台词生成，点击 **「🔊 声音」** 可调整落子音效、中/日语配音及云端/本地语音后端。
 
-## 验证、许可与免责声明
+> [!TIP]
+> **对局操作小贴士**
+> - **战术标记**：在棋盘上**按住鼠标右键拖动**可绘制战术箭头，右键单击格子可高亮标记。
+> - **快捷导航**：按 `F` 键翻转棋盘视角，使用 `←` / `→` / `Home` / `End` 逐手回看历史局面。
+> - **棋谱保存**：服务仅监听本机内存，所有标签页共享当前棋局；重启服务前请通过左下角 **「📋 PGN / FEN 导入导出」** 保存重要对局。
 
-在本目录使用虚拟环境运行 `python -B -m unittest discover -s tests -v`。完整浏览器验证 `python -B tools/web_smoke.py` 需要本机 Chrome、Playwright、Stockfish 以及本地棋手素材，默认使用离线台词和本地录音。加 `--cloud` 会调用付费服务。
+---
 
-棋盘代码来自本地 BANDORI-PET-REV 项目的对弈扩展。`llm_api_compat.py`、`llm_thinking.py` 和 `relationship.py` 的部分逻辑改编自 HELPMEEADICE/BANDORI-PET-REV，保留原项目 GPL-3.0 许可，见 `LICENSE`。私有模型、录音、角色资料、头像和引擎二进制不包含在源码包中。
+## 🎬 演出与并发架构
 
-网页运行库和示例的构建脚本是 `web_stage/build.mjs`；`web_stage/public/` 附 Mochi2D、fflate、Lucide 许可与第三方声明。需要重建时，将 Mochi2D 0.24.1 源码（提交 `c9076b1e1454332750061774a80dccf999231264`）放到 `.runtime/web-stage-build`，在项目目录执行：
+```mermaid
+flowchart LR
+    Move["♟️ 玩家落子 / 引擎回招"] --> Session["ChessGameSession<br/>更新 _revision 与着法评级"]
+    Session --> Mood["TableMood 状态机<br/>按棋风计算警觉/欣喜/关切与余韵"]
+    Session -.->|"异步并行 · 不阻塞走棋"| LLM["Companion 大模型 / 离线台本<br/>中文台词 + &lt;ja&gt;日文&lt;/ja&gt; + [双动作]"]
+    LLM --> Voice["语音合成层<br/>云端克隆 MP3 / 本地 Qwen3-TTS WAV"]
+    Mood --> Stage["🖥️ 浏览器 WebGL2 舞台 (60Hz)<br/>视线切换 · 停顿处双动作过渡 · 25Hz 音频口型"]
+    Voice --> Stage
+```
+
+<details>
+<summary><b>📂 点击展开项目目录结构</b></summary>
+
+```text
+BandoriChess/
+├── play.py                     # 本地 Web 服务启动入口（默认 127.0.0.1:18484）
+├── start.bat                   # Windows 一键启动/复用脚本
+├── requirements.txt            # 纯净依赖清单（仅 chess 与 requests）
+├── bandori_chess/
+│   ├── server.py               # 多线程 HTTP 服务、静态资源与流式模型接口
+│   ├── game_session.py         # 棋局生命周期、异步点评队列与版本隔离 (_revision)
+│   ├── review_engine.py        # Stockfish UCI / 内置回退引擎与确定性复盘分析
+│   ├── table_mood.py           # 棋局短期情绪状态机与跨回合衰减
+│   ├── openings.py             # ECO 开局库识别与角色偏好开局引导
+│   ├── personas.py             # 棋手档案契约与无私有素材时的「小凛」默认回退
+│   ├── companion.py            # 棋局上下文提示词、双语标签解析与双动作提取
+│   ├── relationship.py         # 独立 SQLite 好感度、信任度与长期互动记录
+│   ├── tts.py                  # 云端语音克隆预热、MP3 时长解析与磁盘缓存
+│   ├── local_voice.py          # 可选本地 Qwen3-TTS 0.6B 独立子进程推理桥
+│   ├── web_models.py           # 本地 .moc3 模型 ZIP 按需索引与衣柜映射
+│   ├── settings.py             # 并发安全的本机配置读写（隔离在 private/）
+│   └── static/                 # 前端棋盘、复盘图表、音频口型采样与 WebGL2 演员控制
+├── web_stage/
+│   ├── build.mjs               # WebGL2 Cubism 运行库构建脚本
+│   └── public/                 # 编译产物 runtime.js、第三方声明与原创模型「小凛 (lin)」
+├── tools/                      # 头像截图生成、自动化浏览器冒烟与白名单源码打包
+└── tests/                      # 15 项全链路离线回归测试
+```
+
+</details>
+
+---
+
+## 📦 本地资源约定
+
+公开仓库不捆绑任何私有角色包或密钥。你可以通过在项目根目录创建 `private/` 目录（已被 `.gitignore` 忽略，不会随 Git 提交）按以下约定扩展本地棋手与语音：
+
+| 路径 | 用途与格式约定 |
+| :--- | :--- |
+| `private/players.json` | 棋手配置数组，字段定义见 [`bandori_chess/personas.py`](bandori_chess/personas.py) 的 `ChessPersona`（至少包含 `character`、`display_name`、`band_id`、`band_name`、`elo`、`style_title`、`style_summary`、`accent_color`）。 |
+| `private/model_New.zip` | 本机模型压缩包。按 `model/<角色>/adv_live2d_*/<名称>.model3.json` 自动建索引，仅加载具备动作和表情的 `.moc3` 模型（`tomori` 自动映射棋手 `tomorin`），仅展示与 `players.json` 取交集的角色并按需流式读取。单个模型目录亦可直接在「新对局 → 导入模型」临时载入。 |
+| `private/characters/<角色>/` | 可选角色人设文档（`soul.md`、`profile.md`），供大模型生成贴合性格的棋评与闲聊。 |
+| `private/portraits/<角色>.png` | 可选选人界面缩略头像；可使用 [`tools/portraits.py`](tools/portraits.py) 调用本地浏览器自动渲染生成。 |
+| `private/audio_reference/` | 放置 `<角色>.mp3` 与同目录 `dialog.json`（角色 ID 到参考台本的映射），用于语音克隆参考。启用云端语音预热时会将参考音频与文本提交至你配置的语音服务。 |
+| `private/Qwen3-TTS-12Hz-0.6B-Base/` | **可选本地离线语音（实验特性）**：放置模型权重，并在 `.runtime/qwen-env` 配置含 CUDA 与 `qwen_tts` 的独立 Python 环境后，可在「声音设置」切换至本地合成（Windows 笔记本需接通电源）。 |
+| `private/config.json` & `.runtime/` | `private/config.json` 保存本机设置与 API 密钥；`.runtime/chess.db` 保存独立关系进度，其余运行缓存均可自动重建。 |
+
+---
+
+## 🛠️ 验证与构建
+
+在本目录使用虚拟环境运行后端单元测试：
+
+```powershell
+.\.venv\Scripts\python.exe -B -m unittest discover -s tests -v
+```
+
+完整浏览器冒烟测试 `python -B tools/web_smoke.py` 需要本机 Chrome、Playwright、Stockfish 及本地棋手素材（默认使用离线台词与本地参考音频；传入 `--cloud` 会真实调用已配置的付费云端服务）。
+
+<details>
+<summary><b>🔧 重建 WebGL2 运行库（<code>web_stage/public/runtime.js</code>）</b></summary>
+
+仓库已附带预构建的 `web_stage/public/runtime.js` 及 Mochi2D、fflate、Lucide 许可声明，日常运行**无需安装 Node.js**。如需自行重建，请将 Mochi2D `0.24.1` 源码（提交 `c9076b1e1454332750061774a80dccf999231264`）放入 `.runtime/web-stage-build`，然后在项目目录执行：
 
 ```powershell
 npm.cmd install --prefix .runtime/stage-deps --cache .runtime/stage-deps/npm-cache --no-audit --no-fund --no-save --ignore-scripts esbuild@0.25.12 fflate@0.8.2 lucide@0.468.0 @resvg/resvg-js@2.6.2
 node web_stage/build.mjs
 ```
 
-**免责声明**：本项目为非官方、非商业性质的个人技术学习与同人工具项目，与 Bushiroad、Craft Egg 或任何官方机构无关。公开仓库仅分发项目源码与原创示例角色「小凛」（`web_stage/public/lin/`），**不包含、亦不提供**任何商业作品的模型、语音、立绘、角色设定文件或第三方引擎二进制。相关作品名称与角色知识产权均归各自原权利人所有。
+</details>
+
+---
+
+## ⚖️ 许可与免责声明
+
+- **开源许可**：本项目棋盘代码衍生自本地 `BANDORI-PET-REV` 对弈扩展，`llm_api_compat.py`、`llm_thinking.py` 与 `relationship.py` 的部分逻辑改编自 [HELPMEEADICE/BANDORI-PET-REV](https://github.com/HELPMEEADICE/BANDORI-PET-REV)，遵循原项目 **[GNU GPL-3.0](LICENSE)** 开源协议分发。`web_stage/public/` 内附第三方依赖（Mochi2D、fflate、Lucide 等）的各自开源许可全文（详见 [`web_stage/public/notices.txt`](web_stage/public/notices.txt)）。
+
+> [!IMPORTANT]
+> **非官方同人项目免责声明**  
+> 本项目为非官方、非商业性质的个人技术学习与同人工具项目，与 Bushiroad、Craft Egg 或任何官方机构无任何关联。  
+> 公开仓库**仅分发**项目源代码与原创示例角色「小凛」（`web_stage/public/lin/`）及配套演示图，**不包含、亦不提供**任何商业作品的模型、语音录音、立绘头像、角色设定文件或第三方引擎二进制。相关商业作品名称与角色知识产权均归各自原权利人所有。

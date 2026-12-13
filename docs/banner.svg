@@ -1,0 +1,112 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 310" width="100%" height="100%" role="img" aria-label="Bandori Chess Banner">
+  <defs>
+    <linearGradient id="bgGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0f1117" />
+      <stop offset="52%" stop-color="#181b28" />
+      <stop offset="100%" stop-color="#1f1b36" />
+    </linearGradient>
+    <radialGradient id="spotPurple" cx="78%" cy="32%" r="48%">
+      <stop offset="0%" stop-color="#9684ed" stop-opacity="0.34" />
+      <stop offset="55%" stop-color="#8fa2d8" stop-opacity="0.10" />
+      <stop offset="100%" stop-color="#0f1117" stop-opacity="0" />
+    </radialGradient>
+    <radialGradient id="spotAmber" cx="18%" cy="80%" r="42%">
+      <stop offset="0%" stop-color="#f6b94b" stop-opacity="0.18" />
+      <stop offset="100%" stop-color="#0f1117" stop-opacity="0" />
+    </radialGradient>
+    <linearGradient id="accentLine" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#9684ed" />
+      <stop offset="55%" stop-color="#8fa2d8" />
+      <stop offset="100%" stop-color="#f6b94b" />
+    </linearGradient>
+    <linearGradient id="boardTile" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#9684ed" stop-opacity="0.16" />
+      <stop offset="100%" stop-color="#9684ed" stop-opacity="0.04" />
+    </linearGradient>
+    <pattern id="chessGrid" width="64" height="64" patternUnits="userSpaceOnUse" patternTransform="rotate(-14)">
+      <rect width="32" height="32" fill="url(#boardTile)" />
+      <rect x="32" y="32" width="32" height="32" fill="url(#boardTile)" />
+    </pattern>
+  </defs>
+
+  <!-- Base Card -->
+  <rect width="1200" height="310" rx="20" fill="url(#bgGrad)" />
+  <rect width="1200" height="310" rx="20" fill="url(#spotPurple)" />
+  <rect width="1200" height="310" rx="20" fill="url(#spotAmber)" />
+
+  <!-- Decorative Chessboard Perspective Ribbon on Right -->
+  <g opacity="0.85">
+    <path d="M740 0 L1200 0 L1200 310 L630 310 Z" fill="url(#chessGrid)" />
+  </g>
+
+  <!-- Stage Ring & Live2D Audio Lip-Sync Waveform Graphic -->
+  <g transform="translate(960, 152)">
+    <circle cx="0" cy="0" r="106" fill="#161920" fill-opacity="0.72" stroke="#394052" stroke-width="1.5" />
+    <circle cx="0" cy="0" r="88" fill="none" stroke="url(#accentLine)" stroke-width="2" stroke-dasharray="8 6" opacity="0.85" />
+    <circle cx="0" cy="0" r="68" fill="#232833" fill-opacity="0.8" stroke="#9684ed" stroke-opacity="0.35" stroke-width="1.2" />
+
+    <!-- Stylized Chess Knight + Stage Crown -->
+    <path d="M-26 38 L28 38 L24 27 L-22 27 Z" fill="#f6b94b" />
+    <path d="M-18 23 C-18 6, -6 -4, -10 -18 C-19 -14, -26 -8, -32 -12 C-35 -15, -31 -25, -21 -33 C-12 -41, -4 -46, 5 -52 L9 -43 C17 -41, 24 -32, 25 -18 C26 -3, 18 11, 20 23 Z"
+          fill="#f5f3ee" stroke="#9684ed" stroke-width="2" stroke-linejoin="round" />
+    <circle cx="-11" cy="-28" r="2.6" fill="#161920" />
+
+    <!-- Audio Lip-Sync Bars -->
+    <g transform="translate(-52, 54)" fill="#8fa2d8">
+      <rect x="0" y="6" width="5" height="8" rx="2.5" opacity="0.6" />
+      <rect x="11" y="2" width="5" height="16" rx="2.5" opacity="0.85" />
+      <rect x="22" y="-3" width="5" height="26" rx="2.5" fill="#9684ed" />
+      <rect x="33" y="3" width="5" height="14" rx="2.5" />
+      <rect x="44" y="-5" width="5" height="30" rx="2.5" fill="#f6b94b" />
+      <rect x="55" y="1" width="5" height="18" rx="2.5" />
+      <rect x="66" y="-2" width="5" height="24" rx="2.5" fill="#9684ed" />
+      <rect x="77" y="4" width="5" height="12" rx="2.5" opacity="0.85" />
+      <rect x="88" y="6" width="5" height="8" rx="2.5" opacity="0.6" />
+      <rect x="99" y="7" width="5" height="6" rx="2.5" opacity="0.45" />
+    </g>
+  </g>
+
+  <!-- Left Content Block -->
+  <g transform="translate(64, 58)">
+    <!-- Kicker Pill -->
+    <rect x="0" y="0" width="276" height="28" rx="14" fill="#232833" stroke="#394052" stroke-width="1" />
+    <circle cx="16" cy="14" r="4.5" fill="#7cb556" />
+    <text x="29" y="18.5" fill="#cfcdc6" font-family="Segoe UI, Microsoft YaHei UI, PingFang SC, sans-serif" font-size="12.5" font-weight="600" letter-spacing="0.6">
+      LOCAL WEBGL2 LIVE2D CHESS ARENA
+    </text>
+
+    <!-- Main Title -->
+    <text x="0" y="86" fill="#f5f3ee" font-family="Bahnschrift, Segoe UI, Microsoft YaHei UI, sans-serif" font-size="54" font-weight="700" letter-spacing="-0.5">
+      Bandori <tspan fill="#9684ed">Chess</tspan>
+    </text>
+    <rect x="2" y="102" width="168" height="3.5" rx="1.75" fill="url(#accentLine)" />
+
+    <!-- Subtitle -->
+    <text x="0" y="138" fill="#cfcdc6" font-family="Segoe UI, Microsoft YaHei UI, PingFang SC, sans-serif" font-size="19" font-weight="500">
+      在浏览器中与会观察棋盘、随局势变换神情、按语音实时对口型的 Live2D 棋手对弈
+    </text>
+
+    <!-- Feature Chips -->
+    <g transform="translate(0, 166)" font-family="Segoe UI, Microsoft YaHei UI, PingFang SC, sans-serif" font-size="13" font-weight="600">
+      <g transform="translate(0, 0)">
+        <rect width="154" height="32" rx="8" fill="#232833" stroke="#9684ed" stroke-opacity="0.55" />
+        <text x="77" y="20.5" fill="#f5f3ee" text-anchor="middle">🎭 棋局情绪与双动作</text>
+      </g>
+      <g transform="translate(166, 0)">
+        <rect width="156" height="32" rx="8" fill="#232833" stroke="#8fa2d8" stroke-opacity="0.55" />
+        <text x="78" y="20.5" fill="#f5f3ee" text-anchor="middle">🎙️ 25Hz 音频驱动口型</text>
+      </g>
+      <g transform="translate(334, 0)">
+        <rect width="158" height="32" rx="8" fill="#232833" stroke="#f6b94b" stroke-opacity="0.55" />
+        <text x="79" y="20.5" fill="#f5f3ee" text-anchor="middle">📊 确定性复盘与重下</text>
+      </g>
+      <g transform="translate(504, 0)">
+        <rect width="152" height="32" rx="8" fill="#232833" stroke="#7cb556" stroke-opacity="0.55" />
+        <text x="76" y="20.5" fill="#f5f3ee" text-anchor="middle">⚡ 零 Web 框架依赖</text>
+      </g>
+    </g>
+  </g>
+
+  <!-- Outer Subtle Border -->
+  <rect x="0.75" y="0.75" width="1198.5" height="308.5" rx="19.25" fill="none" stroke="#394052" stroke-width="1.5" />
+</svg>

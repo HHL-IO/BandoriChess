@@ -10,6 +10,7 @@ FILES = {
         "local_voice.py openings.py personas.py relationship.py review_engine.py server.py settings.py table_mood.py tts.py web_models.py"
     ),
     "bandori_chess/static": "app.js index.html pieces.js styles.css web_actor.js",
+    "docs": "arena-live.png banner.svg review-panel.png",
     "tests": "test_chess.py",
     "tools": "portraits.py source_zip.py web_smoke.py",
     "web_stage": "build.mjs",
