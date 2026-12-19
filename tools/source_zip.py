@@ -5,6 +5,7 @@ from zipfile import ZIP_DEFLATED, ZipFile
 ROOT = Path(__file__).resolve().parents[1]
 FILES = {
     "": ".gitignore LICENSE README.md requirements.txt start.bat play.py",
+    ".github/workflows": "ci.yml",
     "bandori_chess": (
         "__init__.py companion.py game_session.py llm_api_compat.py llm_thinking.py "
         "local_voice.py openings.py personas.py relationship.py review_engine.py server.py settings.py table_mood.py tts.py web_models.py"

@@ -52,6 +52,7 @@
       <nav class="sidebar-tabs" role="tablist">
         <button class="tab-btn active" data-tab="play" role="tab" title="棋谱"><span class="tab-icon">♟️</span><span class="tab-label">棋谱</span></button>
         <button class="tab-btn" data-tab="review" role="tab" title="复盘"><span class="tab-icon">📊</span><span class="tab-label">复盘</span></button>
+        <button class="tab-btn" data-tab="archive" role="tab" title="错题重练与历史对局"><span class="tab-icon">🎯</span><span class="tab-label">错题</span></button>
         <button class="sidebar-collapse-btn" id="btnCollapseSidebar" type="button" aria-label="折叠侧栏" aria-expanded="true" title="折叠侧栏">◀</button>
       </nav>
 
@@ -150,6 +151,20 @@
           <div class="key-moments-section">
             <div class="section-subtitle">⚡ 关键转折</div>
             <div id="keyMomentsList" class="key-moments-list"></div>
+          </div>
+        </div>
+      </div>
+
+      <!-- TAB 3: Mistake Archive & Match History -->
+      <div class="tab-panel" id="tab-archive">
+        <div class="archive-scroll">
+          <div class="key-moments-section">
+            <div class="section-subtitle">🎯 错题本重练</div>
+            <div id="archiveMistakesList" class="key-moments-list"></div>
+          </div>
+          <div class="key-moments-section">
+            <div class="section-subtitle">📜 历史对局</div>
+            <div id="archiveMatchesList" class="key-moments-list"></div>
           </div>
         </div>
       </div>

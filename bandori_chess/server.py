@@ -126,10 +126,12 @@ class BandoriChessApp:
         self.catalog = PersonaCatalog(assets, profiles, self.web_models.outfits)
         self.bridge = Companion(self.catalog, config_path, runtime)
         self.tts_cloner = SiliconFlowVoiceCloner(assets, config_path, runtime)
-        self.local_voice = LocalVoice()
+        self.local_voice = LocalVoice(runtime / "tts_cache")
         self.engine = ChessEngineService(assets)
         try:
-            self.session = ChessGameSession(self.catalog, self.engine, self.bridge)
+            self.session = ChessGameSession(
+                self.catalog, self.engine, self.bridge, snapshot_path=runtime / "active_game.json"
+            )
         except BaseException:
             self.close()
             raise
@@ -220,6 +222,11 @@ def create_http_server(
                     self._send_json({"ok": True, "settings": app.bridge.get_llm_settings_public()})
                     return
 
+                if path == "/api/archive":
+                    archive = app.bridge.relationships.list_archive()
+                    self._send_json({"ok": True, **archive})
+                    return
+
                 if path.startswith("/api/avatar/"):
                     character = path.rsplit("/", 1)[-1].strip()
                     app.catalog.get(character)
@@ -287,6 +294,7 @@ def create_http_server(
                         from_sq=str(body.get("from") or ""),
                         to_sq=str(body.get("to") or ""),
                         promotion=str(body.get("promotion") or ""),
+                        clocks=body.get("clocks") if isinstance(body.get("clocks"), dict) else None,
                     )
                     self._send_json({"ok": True, "state": state})
                     return
@@ -353,7 +361,23 @@ def create_http_server(
                     return
 
                 if path == "/api/game/import_pgn":
+                    app.local_voice.cancel()
                     state = app.session.import_pgn_or_fen(str(body.get("pgn") or ""))
+                    self._send_json({"ok": True, "state": state})
+                    return
+
+                if path == "/api/archive/drill":
+                    app.local_voice.cancel()
+                    state = app.session.drill_mistake(
+                        str(body.get("match_key") or ""),
+                        int(body.get("ply") or 1),
+                    )
+                    self._send_json({"ok": True, "state": state})
+                    return
+
+                if path == "/api/archive/load":
+                    app.local_voice.cancel()
+                    state = app.session.load_archived_match(str(body.get("match_key") or ""))
                     self._send_json({"ok": True, "state": state})
                     return
 
@@ -389,8 +413,7 @@ def create_http_server(
                             raise ValueError('无效角色')
                         _, reference, transcript = app.tts_cloner._find_ref_audio(character)
                         audio = app.local_voice.synthesize(text, 'Chinese' if language == 'Chinese' else 'Japanese',
-                                                           reference, transcript)
-                        timing['source'] = 'local'
+                                                           reference, transcript, timing=timing)
                         with wave.open(io.BytesIO(audio)) as wav:
                             duration = wav.getnframes() / wav.getframerate()
                     else:

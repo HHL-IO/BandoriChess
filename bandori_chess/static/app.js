@@ -139,6 +139,7 @@
     gameSeq: 0, // bumped on every new game so stale async chains can bail out
     clocks: { white: 600, black: 600, inc: 0, unlimited: false },
     clockTimer: null,
+    idleThinkSec: 0,
     // board DOM caches
     squares: new Map(), // view index (row * 8 + col) -> element
     pieceEls: new Map(), // square -> piece element
@@ -645,9 +646,18 @@
   const SQ_RE = /^[a-h][1-8]$/;
 
   function boardGaze(square) {
-    if (!SQ_RE.test(square || "")) return [-.6, -.25];
-    const [x, y] = squareCenterCoords(square);
-    return [-1 + x / 1050, .85 - y / 470];
+    if (!SQ_RE.test(square || "")) return [-.6, -.25, "board"];
+    const [col, row] = viewColRow(square);
+    const [x, y] = [col * 100 + 50, row * 100 + 50];
+    const zone = `${row < 4 ? "t" : "b"}${col < 4 ? "l" : "r"}`;
+    return [-1 + x / 1050, .85 - y / 470, zone];
+  }
+
+  function focusSquareFor(msg) {
+    const text = String(msg?.text || "");
+    const found = [...text.matchAll(/\b(?:[KQRBN]?x?)?([a-h][1-8])[+#]?\b/g)];
+    if (found.length) return found[found.length - 1][1];
+    return App.userArrows?.at(-1)?.to || App.hintArrow?.to || App.state?.check_square || App.hl?.to;
   }
 
   function drawSvgArrow(svg, fromSq, toSq, color, opacity = 0.82, width = 18) {
@@ -972,8 +982,14 @@
       } else {
         const idx = App.userArrows.findIndex((a) => a.from === start && a.to === end);
         if (idx >= 0) App.userArrows.splice(idx, 1);
-        else App.userArrows.push({ from: start, to: end });
+        else {
+          App.userArrows.push({ from: start, to: end });
+          if (!App.busy && !App.currentAudio && !App.voiceRequest) {
+            App.webActor?.react("watch", { look: boardGaze(end), board: true, delay: 1500 });
+          }
+        }
       }
+      App.idleThinkSec = 0;
       updateBoardClasses();
       renderArrows();
       return;
@@ -1054,7 +1070,12 @@
     playMoveSoundSoon({ is_capture: isCapture, gives_check: false });
 
     try {
-      const res = await apiPost("/api/game/move", { from: fromSq, to: toSq, promotion });
+      const res = await apiPost("/api/game/move", {
+        from: fromSq,
+        to: toSq,
+        promotion,
+        clocks: { white: App.clocks.white, black: App.clocks.black },
+      });
       if (seq !== App.gameSeq) return;
       const st = res.state;
       const fresh = (st.moves || []).slice(n0);
@@ -1116,7 +1137,10 @@
       App.clocks[App.state.user_color] += App.clocks.inc || 0;
       App.clockTurn = null;
       applyState(st, { snapToEnd: true, mergeChat: true });
-      if (st.outcome?.over) SoundFX.play("end");
+      if (st.outcome?.over) {
+        SoundFX.play("end");
+        if (App.activeTab === "archive") refreshArchivePanel();
+      }
     } catch (err) {
       App.webActor?.idle();
       toast(err.message || "走棋失败", "error");
@@ -1197,7 +1221,14 @@
     document.documentElement.style.setProperty("--girl", accent);
 
     if (opts.autoFlip) App.flipped = state.user_color === "black";
-    if (opts.resetClock) parseTimeControl(state.time_control);
+    if (opts.resetClock) {
+      parseTimeControl(state.time_control);
+      if (state.clocks && (state.moves || []).length > 0) {
+        if (typeof state.clocks.white === "number") App.clocks.white = state.clocks.white;
+        if (typeof state.clocks.black === "number") App.clocks.black = state.clocks.black;
+      }
+    }
+    App.idleThinkSec = 0;
     if (typeof opts.viewPly === "number") App.viewPly = opts.viewPly;
     else if (opts.snapToEnd || App.viewPly >= prevMoveCount) App.viewPly = moves().length;
 
@@ -1639,7 +1670,7 @@
       trace,
       lead: msg.lead_action || "",
       action: msg.action || "smile",
-      look: boardGaze(App.hintArrow?.to || App.hl?.to),
+      look: boardGaze(focusSquareFor(msg)),
       duration: Math.max(2.5, Math.min(8, length * galPerCharMs(msg.text) / 1000 + 1.2)),
     };
   }
@@ -1895,11 +1926,22 @@
   function startClockLoop() {
     if (App.clockTimer) clearInterval(App.clockTimer);
     App.clockTimer = setInterval(() => {
-      if (!App.state || App.state.outcome?.over || App.clocks.unlimited) return;
-      if (moves().length === 0) return;
-      const t = App.clockTurn || App.state.turn;
-      App.clocks[t] = Math.max(0, App.clocks[t] - 1);
-      updateClockDisplay();
+      if (!App.state || App.state.outcome?.over) return;
+      if (moves().length > 0 && !App.clocks.unlimited) {
+        const t = App.clockTurn || App.state.turn;
+        App.clocks[t] = Math.max(0, App.clocks[t] - 1);
+        updateClockDisplay();
+      }
+      if (canAct() && moves().length > 0 && !App.busy && !App.currentAudio && !App.voiceRequest) {
+        App.idleThinkSec = (App.idleThinkSec || 0) + 1;
+        if (App.idleThinkSec >= 18) {
+          App.idleThinkSec = -4;
+          const sq = App.selectedSq || App.userArrows?.at(-1)?.to || App.state.check_square || App.hl?.to;
+          App.webActor?.react("watch", { look: boardGaze(sq), board: true, delay: 2600 });
+        }
+      } else {
+        App.idleThinkSec = 0;
+      }
     }, 1000);
   }
 
@@ -1932,13 +1974,127 @@
 
   // ── Actions ────────────────────────────────────────────────────────────
   function switchSidebarTab(tabId) {
-    if (!["play", "review"].includes(tabId)) return;
+    if (!["play", "review", "archive"].includes(tabId)) return;
     App.activeTab = tabId;
     document.querySelectorAll(".tab-btn").forEach((b) => {
       b.classList.toggle("active", b.dataset.tab === tabId);
     });
     document.querySelectorAll(".tab-panel").forEach((p) => {
       p.classList.toggle("active", p.id === `tab-${tabId}`);
+    });
+    if (tabId === "archive") refreshArchivePanel();
+  }
+
+  async function refreshArchivePanel() {
+    const mBox = $("archiveMistakesList");
+    const gBox = $("archiveMatchesList");
+    if (!mBox || !gBox) return;
+    try {
+      const { mistakes = [], matches = [] } = await apiGet("/api/archive");
+      mBox.innerHTML = "";
+      if (!mistakes.length) {
+        const empty = document.createElement("div");
+        empty.className = "archive-empty";
+        empty.textContent = "还没有收录错题。完成对局或点击「赛后深度复盘」后，你的失误与漏着会自动收入这里供随时重练。";
+        mBox.appendChild(empty);
+      } else {
+        for (const item of mistakes) {
+          const row = document.createElement("div");
+          row.className = "km-row";
+          const left = document.createElement("div");
+          left.className = "km-left";
+          const pill = document.createElement("span");
+          pill.className = "cls-pill";
+          pill.style.background = item.color || "#e58f2a";
+          pill.textContent = `${item.badge} ${item.label_zh}`;
+          const info = document.createElement("div");
+          info.innerHTML = `<div><b>第 ${item.ply} 手 ${escapeHtml(item.san)}</b> → 最佳 ${escapeHtml(item.best_move_san)}</div>` +
+            `<div class="archive-meta">vs ${escapeHtml(item.display_name)} · ${escapeHtml(item.opening_name || "")}</div>`;
+          left.append(pill, info);
+
+          const btns = document.createElement("div");
+          btns.className = "km-btns";
+          const bDrill = document.createElement("button");
+          bDrill.className = "tiny-btn warn";
+          bDrill.textContent = "🎯 重练";
+          bDrill.onclick = () => startMistakeDrill(item.match_key, item.ply, bDrill);
+          btns.appendChild(bDrill);
+          row.append(left, btns);
+          mBox.appendChild(row);
+        }
+      }
+
+      gBox.innerHTML = "";
+      if (!matches.length) {
+        const empty = document.createElement("div");
+        empty.className = "archive-empty";
+        empty.textContent = "暂无已归档的历史对局。";
+        gBox.appendChild(empty);
+      } else {
+        for (const g of matches) {
+          const row = document.createElement("div");
+          row.className = "km-row";
+          const left = document.createElement("div");
+          left.className = "km-left";
+          const pill = document.createElement("span");
+          pill.className = "cls-pill";
+          const won = g.winner && g.winner === g.user_color;
+          const draw = g.winner === "draw" || g.result === "1/2-1/2";
+          pill.style.background = g.result === "*" ? "#5c6bc0" : won ? "#5b9f49" : draw ? "#78909c" : "#c75d5d";
+          pill.textContent = g.result === "*" ? "复盘" : won ? "胜利" : draw ? "和棋" : "惜败";
+          const accTxt = g.accuracy != null ? ` · 准确度 ${Number(g.accuracy).toFixed(1)}%` : "";
+          const info = document.createElement("div");
+          info.innerHTML = `<div><b>vs ${escapeHtml(g.display_name)}</b>（${g.plies} 手${accTxt}）</div>` +
+            `<div class="archive-meta">${escapeHtml(g.opening_name || "")} · ${escapeHtml(g.played_at || "")}</div>`;
+          left.append(pill, info);
+
+          const btns = document.createElement("div");
+          btns.className = "km-btns";
+          const bLoad = document.createElement("button");
+          bLoad.className = "tiny-btn";
+          bLoad.textContent = "📂 载入";
+          bLoad.onclick = () => loadArchivedMatch(g.match_key, bLoad);
+          btns.appendChild(bLoad);
+          row.append(left, btns);
+          gBox.appendChild(row);
+        }
+      }
+    } catch (err) {
+      toast("读取错题与历史失败：" + err.message, "error");
+    }
+  }
+
+  async function startMistakeDrill(matchKey, ply, btn) {
+    if (!guardIdle()) return;
+    await withButton(btn, "…", async () => {
+      try {
+        interruptTurn();
+        const res = await apiPost("/api/archive/drill", { match_key: matchKey, ply });
+        App.gameSeq++;
+        $("gameOverBanner").classList.add("hidden");
+        applyState(res.state, { autoFlip: true, resetClock: true, snapToEnd: true });
+        switchSidebarTab("play");
+        toast("已载入错题局面，找出更好的那一手吧！", "success");
+        if (res.state.has_pending_commentary) triggerAsyncCommentary();
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    });
+  }
+
+  async function loadArchivedMatch(matchKey, btn) {
+    if (!guardIdle()) return;
+    await withButton(btn, "…", async () => {
+      try {
+        interruptTurn();
+        const res = await apiPost("/api/archive/load", { match_key: matchKey });
+        App.gameSeq++;
+        applyState(res.state, { autoFlip: true, resetClock: true, snapToEnd: true });
+        switchSidebarTab("review");
+        toast("已载入历史对局棋谱", "success");
+      } catch (err) {
+        toast(err.message, "error");
+      }
     });
   }
 
@@ -2121,13 +2277,13 @@
   // ── Character picker ───────────────────────────────────────────────────
   async function openNewGameModal() {
     try {
+      App.pickerChar = App.state?.character || "";
+      $("setupRandomCostume").checked = !!App.state?.random_costume;
       if (!App.catalogChars.length) {
         const data = await apiGet("/api/characters");
         App.catalogBands = data.bands || [];
         App.catalogChars = data.characters || [];
       }
-      App.pickerChar = App.state?.character || "";
-      $("setupRandomCostume").checked = !!App.state?.random_costume;
       renderBandFilters();
       renderCharGrid();
       renderSelectedPersonaDetail();

@@ -140,7 +140,9 @@ export function createActor(toast, outfits = {}) {
     stage.dataset.action = "idle";
     stage.dataset.speaking = "false";
     stage.dataset.gaze = "center";
+    stage.dataset.gazeZone = "center";
     stage.dataset.mouth = "0";
+    gazeTarget = [0, 0];
     if (!model) return;
     status.textContent = label;
     model.stopLooking();
@@ -179,7 +181,9 @@ export function createActor(toast, outfits = {}) {
   }
   function directGaze(look) {
     stage.dataset.gaze = look ? "board" : "center";
-    if (look) model.lookAt(...look);
+    stage.dataset.gazeZone = look?.[2] || (look ? "board" : "center");
+    gazeTarget = look ? [look[0], look[1]] : [0, 0];
+    if (look) model.lookAt(look[0], look[1]);
     else model.stopLooking();
   }
   async function perform() {
@@ -240,7 +244,7 @@ export function createActor(toast, outfits = {}) {
     react(tag, {line, audio, levels, next, at, look, delay:waiting ? 4500 : duration*1000});
     cue.waiting = waiting;
   }
-  let tilt=0, nod=0, brow=0;
+  let tilt=0, nod=0, brow=0, gazeX=0, gazeY=0, gazeTarget=[0, 0];
   function frame(now, dt) {
     if (!model) return;
     if (cue && (cue.audio ? cue.audio.paused || cue.audio.ended : now > cue.end)) idle();
@@ -258,14 +262,17 @@ export function createActor(toast, outfits = {}) {
     const t = cue ? (now-cue.start)/1000 : 0;
     const [ , lean, pitch, focus] = cue ? cues[cue.action] : ["",0,0,0];
     const amount = Math.min(1, dt*10);
+    const gazeAmount = Math.min(1, dt*7);
     tilt += (lean-tilt)*amount;
     const dip = cue?.action === "nod" && t < .85 ? .85*Math.sin(t*7.4) : 0;
     nod += (pitch+dip-nod)*amount;
     brow += (focus-brow)*amount;
+    gazeX += (gazeTarget[0]-gazeX)*gazeAmount;
+    gazeY += (gazeTarget[1]-gazeY)*gazeAmount;
     if (target === sample) {
-      model.setParameter("ParamChessTilt",tilt);
-      model.setParameter("ParamChessNod",nod);
-      model.setParameter("ParamChessFocus",brow);
+      model.setParameter("ParamChessTilt", Math.max(-1, Math.min(1, tilt + gazeX * .28)));
+      model.setParameter("ParamChessNod", Math.max(-1, Math.min(1, nod - gazeY * .22)));
+      model.setParameter("ParamChessFocus", brow);
     }
     if (eyes) model.setParameter(eyes, cue?.action === "wink" && t>.18 && t<.55 ? 0 : 1);
     if (lip) {
@@ -313,7 +320,7 @@ export function createActor(toast, outfits = {}) {
       // Apply the audio clock at the lip-sync step so they cannot close the mouth.
       const sync = model.runtime.animator.lipSync;
       if (sync && item) sync.setLive({next:()=>Number(stage.dataset.mouth||0)/100}, "replace");
-      tilt=nod=brow=0;
+      tilt=nod=brow=gazeX=gazeY=0;
       stage.dataset.state = "ready";
       stage.dataset.mouth = "0";
       perform().catch(logFailure);

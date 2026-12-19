@@ -1,5 +1,6 @@
 """Relationship scoring adapted from BANDORI-PET-REV; dedicated chess records."""
 from contextlib import closing
+import json
 import sqlite3
 
 MOOD_LABELS = {
@@ -162,6 +163,11 @@ class Relationships:
                 player TEXT, character TEXT, affection INTEGER DEFAULT 50, trust INTEGER DEFAULT 50,
                 familiarity INTEGER DEFAULT 20, mood TEXT DEFAULT 'calm', mood_intensity INTEGER DEFAULT 30,
                 PRIMARY KEY(player, character))""")
+            db.execute("""CREATE TABLE IF NOT EXISTS match_history (
+                match_key TEXT PRIMARY KEY, played_at TEXT, character TEXT, display_name TEXT,
+                user_color TEXT, elo INTEGER, opening_name TEXT, result TEXT, winner TEXT,
+                reason_zh TEXT, plies INTEGER, accuracy REAL, start_fen TEXT, pgn TEXT,
+                mistakes_json TEXT)""")
 
     def snapshot(self, player, character):
         with closing(sqlite3.connect(self.path)) as db:
@@ -184,3 +190,83 @@ class Relationships:
                 max(-5, min(5, delta["affection_delta"] + bonus)), delta["trust_delta"],
                 int(bool(text or bonus)), delta["mood"], delta["mood_intensity"], player, character))
         return self.snapshot(player, character)
+
+    def save_match(self, entry: dict) -> None:
+        mistakes_raw = json.dumps(entry.get("mistakes") or [], ensure_ascii=False)
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute(
+                """INSERT OR REPLACE INTO match_history (
+                    match_key, played_at, character, display_name, user_color, elo,
+                    opening_name, result, winner, reason_zh, plies, accuracy,
+                    start_fen, pgn, mistakes_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    str(entry["match_key"]),
+                    str(entry.get("played_at") or ""),
+                    str(entry.get("character") or ""),
+                    str(entry.get("display_name") or ""),
+                    str(entry.get("user_color") or "white"),
+                    int(entry.get("elo") or 1200),
+                    str(entry.get("opening_name") or "标准开局"),
+                    str(entry.get("result") or "*"),
+                    str(entry.get("winner") or ""),
+                    str(entry.get("reason_zh") or ""),
+                    int(entry.get("plies") or 0),
+                    float(entry["accuracy"]) if entry.get("accuracy") is not None else None,
+                    str(entry.get("start_fen") or ""),
+                    str(entry.get("pgn") or ""),
+                    mistakes_raw,
+                ),
+            )
+            db.execute(
+                """DELETE FROM match_history WHERE match_key NOT IN (
+                    SELECT match_key FROM match_history ORDER BY rowid DESC LIMIT 80
+                )"""
+            )
+
+    def get_match(self, match_key: str) -> dict | None:
+        with closing(sqlite3.connect(self.path)) as db:
+            db.row_factory = sqlite3.Row
+            row = db.execute("SELECT * FROM match_history WHERE match_key=?", (str(match_key),)).fetchone()
+        if not row:
+            return None
+        item = dict(row)
+        try:
+            item["mistakes"] = json.loads(item.pop("mistakes_json", "[]") or "[]")
+        except ValueError:
+            item["mistakes"] = []
+        return item
+
+    def list_archive(self, limit: int = 25) -> dict:
+        lim = max(1, min(80, int(limit or 25)))
+        with closing(sqlite3.connect(self.path)) as db:
+            db.row_factory = sqlite3.Row
+            rows = db.execute(
+                """SELECT match_key, played_at, character, display_name, user_color, elo,
+                          opening_name, result, winner, reason_zh, plies, accuracy, mistakes_json
+                   FROM match_history ORDER BY rowid DESC LIMIT ?""",
+                (lim,),
+            ).fetchall()
+        matches = []
+        mistakes = []
+        for r in rows:
+            d = dict(r)
+            try:
+                m_list = json.loads(d.pop("mistakes_json", "[]") or "[]")
+            except ValueError:
+                m_list = []
+            d["mistake_count"] = len(m_list)
+            matches.append(d)
+            for m in m_list:
+                if len(mistakes) < 40:
+                    mistakes.append({
+                        **m,
+                        "match_key": d["match_key"],
+                        "character": d["character"],
+                        "display_name": d["display_name"],
+                        "user_color": d["user_color"],
+                        "elo": d["elo"],
+                        "opening_name": d["opening_name"],
+                        "played_at": d["played_at"],
+                    })
+        return {"matches": matches, "mistakes": mistakes}

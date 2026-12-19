@@ -456,3 +456,67 @@ class BandoriChessTestSuite(unittest.TestCase):
             # Switching back to cloud stops the local worker process.
             self._post("/api/voice/settings", {"provider": "cloud"})
             self.assertIsNotNone(spawned[-1].poll())
+
+            # Second call for an already-synthesized line hits disk WAV cache (`source == "cache"`).
+            self._post("/api/voice/settings", {"provider": "local", "enabled": True, "language": "Chinese"})
+            status_hit, body_hit, src_hit = speak_raw("第二句新台词")
+            self.assertEqual((status_hit, src_hit, body_hit[:4]), (200, "cache", b"RIFF"))
+
+    def test_17_snapshot_restores_active_match_mood_and_clocks(self):
+        with tempfile.TemporaryDirectory(dir=PROJECT_ROOT / ".runtime") as tmp_dir:
+            tmp = Path(tmp_dir)
+            app1 = BandoriChessApp(PROJECT_ROOT, runtime=tmp, config_path=tmp / "config.json")
+            try:
+                app1.session.new_game(
+                    character=app1.catalog.default,
+                    commentary_mode="every_turn",
+                    start_fen="rnbqkbnr/pp2pppp/3p4/2p5/4P3/5N2/PPPP1PPP/RNBQKB1R w KQkq - 0 3",
+                )
+                app1.session.flush_pending_commentary()
+                st1 = app1.session.play_user_move("f1", "b5", clocks={"white": 541.5, "black": 588.0})
+                app1.session.flush_pending_commentary()
+                expected_fen = st1["fen"]
+                expected_mood = app1.session.serialize_state()["table_mood"]
+                expected_chat_len = len(app1.session.chat_history)
+            finally:
+                app1.close()
+
+            self.assertTrue((tmp / "active_game.json").is_file())
+            app2 = BandoriChessApp(PROJECT_ROOT, runtime=tmp, config_path=tmp / "config.json")
+            try:
+                restored = app2.session.serialize_state()
+                self.assertEqual(restored["fen"], expected_fen)
+                self.assertEqual(len(restored["moves"]), 2)
+                self.assertEqual(restored["table_mood"], expected_mood)
+                self.assertEqual(len(restored["chat_history"]), expected_chat_len)
+                self.assertEqual(restored["clocks"], {"white": 541.5, "black": 588.0})
+            finally:
+                app2.close()
+
+    def test_18_archive_records_mistakes_and_supports_redrill(self):
+        self._post("/api/game/new", {"character": self.player, "user_color": "white", "commentary_mode": "quiet"})
+        # Fool's mate setup: 1. f3 e5 2. g4?? (blunder allowing Qh4#)
+        self._post("/api/game/move", {"from": "f2", "to": "f3"})
+        self._post("/api/game/move", {"from": "g2", "to": "g4"})
+        if not self._get("/api/state")["state"]["outcome"]["over"]:
+            self._post("/api/game/review")
+            self._post("/api/game/resign")
+
+        archive = self._get("/api/archive")
+        self.assertGreaterEqual(len(archive["matches"]), 1)
+        self.assertGreaterEqual(len(archive["mistakes"]), 1)
+        mistake = archive["mistakes"][0]
+        self.assertIn(mistake["classification"], ("blunder", "miss", "mistake"))
+
+        drilled = self._post("/api/archive/drill", {
+            "match_key": mistake["match_key"],
+            "ply": mistake["ply"],
+        })["state"]
+        self.assertEqual(drilled["fen"], mistake["fen_before"])
+        self.assertEqual(drilled["turn"], "white")
+        self.assertFalse(drilled["outcome"]["over"])
+        msg = self._post("/api/game/commentary")["message"]
+        self.assertTrue(msg and msg["text"])
+
+        loaded = self._post("/api/archive/load", {"match_key": mistake["match_key"]})["state"]
+        self.assertGreaterEqual(len(loaded["moves"]), 2)

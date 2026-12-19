@@ -1,11 +1,15 @@
 """Stateful Chess Match Session, PGN/FEN Manager, Material Tracker & Live Review Orchestrator."""
 from __future__ import annotations
 
+from dataclasses import asdict
 from datetime import datetime
 import io
+import json
+from pathlib import Path
 import random
 import threading
 from typing import Any
+import uuid
 
 import chess
 import chess.pgn
@@ -91,13 +95,22 @@ class ChessGameSession:
         catalog: PersonaCatalog,
         engine: ChessEngineService,
         bridge: Companion,
+        *,
+        snapshot_path: Path | None = None,
     ) -> None:
         self.catalog = catalog
         self.engine = engine
         self.bridge = bridge
+        self.snapshot_path = snapshot_path
         self._lock = threading.RLock()
 
         self.character = catalog.default
+        self.costume = ""
+        self.costume_name = ""
+        self.random_costume = False
+        self._match_key = uuid.uuid4().hex[:12]
+        self._match_started_at = datetime.now().strftime("%Y-%m-%d %H:%M")
+        self.clocks: dict[str, float] | None = None
         self.user_color: chess.Color = chess.WHITE
         self.custom_elo: int | None = None
         self.time_control: str = "rapid_10_0"
@@ -120,9 +133,11 @@ class ChessGameSession:
         self.custom_result: dict[str, Any] | None = None  # resign / agreed draw / timeout
         self.last_review: dict[str, Any] | None = None
         self.pending_commentary: dict[str, Any] | None = None
+        self._moods: dict[int, TableMood] = {}
         self._revision = 0
 
-        self.new_game(character=self.character)
+        if not self._load_snapshot_unlocked():
+            self.new_game(character=self.character)
 
     def new_game(
         self,
@@ -169,6 +184,9 @@ class ChessGameSession:
             self.move_records = []
             self._moods: dict[int, TableMood] = {}
             self._revision += 1
+            self._match_key = uuid.uuid4().hex[:12]
+            self._match_started_at = datetime.now().strftime("%Y-%m-%d %H:%M")
+            self.clocks = None
             self.chat_history = []
             self._review_cache = {}
             self.custom_result = None
@@ -190,14 +208,16 @@ class ChessGameSession:
                         f"用户执{'白' if self.user_color == chess.WHITE else '黑'}。请用符合你性格的台词向用户打个开局招呼吧！"
                     ),
                 }
+            self._save_snapshot_unlocked()
             return self.serialize_state()
 
-    def play_user_move(self, from_sq: str, to_sq: str, promotion: str = "") -> dict[str, Any]:
+    def play_user_move(self, from_sq: str, to_sq: str, promotion: str = "", clocks: dict[str, Any] | None = None) -> dict[str, Any]:
         with self._lock:
             if self.is_finished():
                 raise ValueError("当前对局已结束，请开启新对局或重下关键步")
             if self.board.turn != self.user_color:
                 raise ValueError("当前不是你的回合")
+            self._accept_clocks_unlocked(clocks)
 
             uci = f"{from_sq.strip().lower()}{to_sq.strip().lower()}"
             if promotion:
@@ -260,6 +280,9 @@ class ChessGameSession:
                     self.move_records[-3] if n >= 3 else None, n // 2,
                 )
             self.pending_commentary = self._decide_turn_commentary_unlocked(user_cls, ai_rec)
+            if self.is_finished():
+                self._archive_match_unlocked()
+            self._save_snapshot_unlocked()
             return self.serialize_state()
 
     def _table_mood(self, outcome: dict) -> TableMood:
@@ -513,6 +536,7 @@ class ChessGameSession:
                 "event_key": "takeback",
                 "prompt": "用户刚刚请求悔了一步棋，想重新思考走法。请用你的性格对他的悔棋吐槽或温柔回应一句！",
             }
+            self._save_snapshot_unlocked()
             return self.serialize_state()
 
     def retry_from_ply(self, ply: int) -> dict[str, Any]:
@@ -541,6 +565,7 @@ class ChessGameSession:
             if not self.board.is_game_over() and self.board.turn != self.user_color:
                 self._play_ai_turn_unlocked()
             self.latest_eval = self.engine.evaluate_position(self.board, time_limit=0.05, depth=10)
+            self._save_snapshot_unlocked()
             return self.serialize_state()
 
     def resign(self) -> dict[str, Any]:
@@ -560,6 +585,8 @@ class ChessGameSession:
                     "event_key": "ai_win",
                     "prompt": "用户主动投子认输了！请用你的角色性格回应这场胜利，可以鼓励他或邀请他一起复盘。",
                 }
+                self._archive_match_unlocked()
+                self._save_snapshot_unlocked()
             return self.serialize_state()
 
     def offer_draw(self) -> dict[str, Any]:
@@ -589,12 +616,14 @@ class ChessGameSession:
                     "event_key": "draw",
                     "prompt": "用户向你提议和棋，考虑到当前局势，你接受了和棋提议。请用你的性格回应一句。",
                 }
+                self._archive_match_unlocked()
             else:
                 self.pending_commentary = {
                     "type": "draw_decline",
                     "event_key": "draw_decline",
                     "prompt": f"用户向你提议和棋，但你拒绝了（当前已走 {len(self.move_records)} 手，你的胜率约 {ai_win_pct:.0f}%）。请用你的性格干脆或俏皮地拒绝求和，鼓励继续下完！",
                 }
+            self._save_snapshot_unlocked()
             state = self.serialize_state()
             state["draw_accepted"] = accepted
             return state
@@ -630,6 +659,9 @@ class ChessGameSession:
 
             review = self.engine.review_full_game(ucis, start_fen=start_fen, time_per_pos=None, depth=IMPORT_REVIEW_DEPTH)
             self._revision += 1
+            self._match_key = uuid.uuid4().hex[:12]
+            self._match_started_at = datetime.now().strftime("%Y-%m-%d %H:%M")
+            self.clocks = None
             self.start_fen = start_fen
             self.board = chess.Board(start_fen)
             for uci in ucis:
@@ -644,6 +676,7 @@ class ChessGameSession:
             self.chat_history = []
             self.pending_commentary = None
             self.latest_eval = self.engine.evaluate_position(self.board, time_limit=0.05, depth=10)
+            self._save_snapshot_unlocked()
             return self.serialize_state()
 
     def run_game_review(self) -> dict[str, Any]:
@@ -663,6 +696,8 @@ class ChessGameSession:
                 raise ValueError("棋局已变化，已取消旧复盘")
             self.move_records = list(review["timeline"])
             self.last_review = review
+            self._archive_match_unlocked()
+            self._save_snapshot_unlocked()
             user_side = "white" if self.user_color == chess.WHITE else "black"
             ai_side = "black" if user_side == "white" else "white"
             u_stats = review[user_side]
@@ -720,7 +755,234 @@ class ChessGameSession:
                 "time": datetime.now().strftime("%H:%M"),
             }
             self.chat_history.append(item)
+            self._save_snapshot_unlocked()
             return item
+
+    def _accept_clocks_unlocked(self, clocks: dict[str, Any] | None) -> None:
+        if not isinstance(clocks, dict):
+            return
+        try:
+            w = float(clocks["white"])
+            b = float(clocks["black"])
+        except (KeyError, TypeError, ValueError):
+            return
+        if 0 <= w <= 86400 and 0 <= b <= 86400:
+            self.clocks = {"white": round(w, 1), "black": round(b, 1)}
+
+    def _extract_user_mistakes_unlocked(self) -> tuple[float | None, list[dict[str, Any]]]:
+        user_side = "white" if self.user_color == chess.WHITE else "black"
+        user_moves = [m for m in self.move_records if m.get("mover") == user_side]
+        accuracy = None
+        if self.last_review and user_side in self.last_review:
+            accuracy = float(self.last_review[user_side].get("accuracy", 0.0))
+        elif user_moves:
+            accuracy = round(sum(float(m.get("accuracy", 100.0)) for m in user_moves) / len(user_moves), 1)
+
+        candidates = []
+        for m in user_moves:
+            if m.get("classification") not in ("blunder", "miss", "mistake"):
+                continue
+            best_san = m.get("best_move_san") or ""
+            if not best_san or best_san == m.get("san"):
+                continue
+            candidates.append({
+                "ply": int(m["ply"]),
+                "san": str(m["san"]),
+                "best_move_san": str(best_san),
+                "best_move_uci": str(m.get("best_move_uci") or ""),
+                "classification": str(m["classification"]),
+                "badge": str(m.get("badge") or "?"),
+                "label_zh": str(m.get("label_zh") or "失误"),
+                "color": str(m.get("color") or "#e58f2a"),
+                "fen_before": str(m["fen_before"]),
+                "win_loss": float(m.get("win_loss") or 0.0),
+                "accuracy": float(m.get("accuracy") or 0.0),
+            })
+        if len(candidates) > 8:
+            candidates.sort(key=lambda x: x["win_loss"], reverse=True)
+            candidates = sorted(candidates[:8], key=lambda x: x["ply"])
+        return accuracy, candidates
+
+    def _archive_match_unlocked(self) -> None:
+        if len(self.move_records) < 2:
+            return
+        persona = self.catalog.get(self.character)
+        ucis = [m["uci"] for m in self.move_records]
+        opening = OPENING_BOOK.identify_game(ucis, start_fen=self.start_fen)
+        outcome = self.game_outcome_dict()
+        accuracy, mistakes = self._extract_user_mistakes_unlocked()
+        if not outcome["over"] and not mistakes:
+            return
+        self.bridge.relationships.save_match({
+            "match_key": self._match_key,
+            "played_at": self._match_started_at,
+            "character": self.character,
+            "display_name": persona.display_name,
+            "user_color": "white" if self.user_color == chess.WHITE else "black",
+            "elo": self.custom_elo or persona.elo,
+            "opening_name": f"{opening['eco']} {opening['name_zh']}",
+            "result": outcome["result"],
+            "winner": outcome["winner"],
+            "reason_zh": outcome["reason_zh"],
+            "plies": len(self.move_records),
+            "accuracy": accuracy,
+            "start_fen": self.start_fen,
+            "pgn": self.export_pgn(),
+            "mistakes": mistakes,
+        })
+
+    def drill_mistake(self, match_key: str, ply: int) -> dict[str, Any]:
+        match = self.bridge.relationships.get_match(match_key)
+        if not match:
+            raise ValueError("未找到该历史对局记录")
+        target = next((m for m in match.get("mistakes") or [] if int(m.get("ply", -1)) == int(ply)), None)
+        if not target or not target.get("fen_before"):
+            raise ValueError("未找到对应的错题局面")
+        char_id = match["character"]
+        try:
+            self.catalog.get(char_id)
+        except ValueError:
+            char_id = self.catalog.default
+        with self._lock:
+            self.new_game(
+                character=char_id,
+                user_color=match.get("user_color") or "white",
+                custom_elo=match.get("elo"),
+                time_control=self.time_control,
+                commentary_mode=self.commentary_mode,
+                start_fen=target["fen_before"],
+                generate_greeting=False,
+            )
+            self.pending_commentary = {
+                "type": "drill",
+                "event_key": "hint",
+                "prompt": (
+                    f"用户从错题本载入了之前第 {target['ply']} 手的失误局面重练（上次在这里走了 `{target['san']}` 被判为【{target['label_zh']}】）。"
+                    f"请不要直接说出最佳着法 `{target['best_move_san']}`，而是用你的性格温柔或俏皮地鼓励他仔细观察当前盘面、找出更好的走法（1～2句话）！"
+                ),
+            }
+            self._save_snapshot_unlocked()
+            return self.serialize_state()
+
+    def load_archived_match(self, match_key: str) -> dict[str, Any]:
+        match = self.bridge.relationships.get_match(match_key)
+        if not match or not match.get("pgn"):
+            raise ValueError("未找到可载入的历史棋谱")
+        with self._lock:
+            try:
+                persona = self.catalog.get(match["character"])
+                self.character = persona.character
+                choices = self.catalog.costumes(persona.character)
+                if self.costume not in choices:
+                    self.costume = next(iter(choices), "")
+                    self.costume_name = choices.get(self.costume, "")
+            except ValueError:
+                pass
+            self.user_color = chess.BLACK if match.get("user_color") == "black" else chess.WHITE
+            state = self.import_pgn_or_fen(match["pgn"])
+            self._match_key = str(match["match_key"])
+            self._match_started_at = str(match.get("played_at") or self._match_started_at)
+            self._save_snapshot_unlocked()
+            return state
+
+    def _save_snapshot_unlocked(self) -> None:
+        if not self.snapshot_path:
+            return
+        payload = {
+            "version": 1,
+            "match_key": self._match_key,
+            "match_started_at": self._match_started_at,
+            "character": self.character,
+            "costume": self.costume,
+            "costume_name": self.costume_name,
+            "random_costume": self.random_costume,
+            "user_color": "white" if self.user_color == chess.WHITE else "black",
+            "custom_elo": self.custom_elo,
+            "time_control": self.time_control,
+            "commentary_mode": self.commentary_mode,
+            "start_fen": self.start_fen,
+            "move_records": self.move_records,
+            "moods": {str(k): asdict(v) for k, v in self._moods.items()},
+            "chat_history": self.chat_history[-60:],
+            "latest_eval": {
+                "white_cp": self.latest_eval.get("white_cp", 0),
+                "white_mate": self.latest_eval.get("white_mate"),
+                "eval_text": self.latest_eval.get("eval_text", "0.00"),
+                "white_win_pct": self.latest_eval.get("white_win_pct", 50.0),
+                "best_move_uci": self.latest_eval.get("best_move_uci", ""),
+                "best_move_san": self.latest_eval.get("best_move_san", ""),
+                "pv_san": self.latest_eval.get("pv_san") or [],
+            },
+            "custom_result": self.custom_result,
+            "last_review": self.last_review,
+            "clocks": self.clocks,
+        }
+        try:
+            self.snapshot_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.snapshot_path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+            tmp.replace(self.snapshot_path)
+        except OSError:
+            pass
+
+    def _load_snapshot_unlocked(self) -> bool:
+        if not self.snapshot_path or not self.snapshot_path.is_file():
+            return False
+        try:
+            data = json.loads(self.snapshot_path.read_text(encoding="utf-8"))
+            if not isinstance(data, dict) or data.get("version") != 1:
+                return False
+            char_id = str(data.get("character") or self.catalog.default)
+            try:
+                persona = self.catalog.get(char_id)
+            except ValueError:
+                persona = self.catalog.get(self.catalog.default)
+            choices = self.catalog.costumes(persona.character)
+            costume = str(data.get("costume") or "")
+            if costume not in choices:
+                costume = next(iter(choices), "")
+            start_fen = str(data.get("start_fen") or chess.STARTING_FEN)
+            board = chess.Board(start_fen)
+            records = list(data.get("move_records") or [])
+            for rec in records:
+                mv = chess.Move.from_uci(str(rec["uci"]))
+                if mv not in board.legal_moves:
+                    return False
+                board.push(mv)
+            self._match_key = str(data.get("match_key") or uuid.uuid4().hex[:12])
+            self._match_started_at = str(data.get("match_started_at") or datetime.now().strftime("%Y-%m-%d %H:%M"))
+            self.character = persona.character
+            self.costume = costume
+            self.costume_name = choices.get(costume, "")
+            self.random_costume = bool(data.get("random_costume"))
+            self.user_color = chess.BLACK if data.get("user_color") == "black" else chess.WHITE
+            raw_elo = data.get("custom_elo")
+            self.custom_elo = int(raw_elo) if raw_elo and int(raw_elo) >= 400 else None
+            self.time_control = str(data.get("time_control") or "rapid_10_0")
+            cm = str(data.get("commentary_mode") or "smart")
+            self.commentary_mode = cm if cm in ("smart", "every_turn", "quiet") else "smart"
+            self.start_fen = start_fen
+            self.board = board
+            self.move_records = records
+            self._moods = {
+                int(k): TableMood(**v)
+                for k, v in (data.get("moods") or {}).items()
+                if isinstance(v, dict)
+            }
+            self.chat_history = list(data.get("chat_history") or [])
+            if isinstance(data.get("latest_eval"), dict):
+                self.latest_eval = data["latest_eval"]
+            else:
+                self.latest_eval = self.engine.evaluate_position(self.board, time_limit=0.04, depth=9)
+            self.custom_result = data.get("custom_result") if isinstance(data.get("custom_result"), dict) else None
+            self.last_review = data.get("last_review") if isinstance(data.get("last_review"), dict) else None
+            self.clocks = None
+            self._accept_clocks_unlocked(data.get("clocks"))
+            self.pending_commentary = None
+            self._revision += 1
+            return True
+        except Exception:
+            return False
 
     def is_finished(self) -> bool:
         return bool(self.custom_result) or self.board.is_game_over()
@@ -863,6 +1125,7 @@ class ChessGameSession:
                 "start_fen": self.start_fen,
                 "check_square": check_sq,
                 "time_control": self.time_control,
+                "clocks": self.clocks,
                 "commentary_mode": self.commentary_mode,
                 "opening": opening,
                 "material": mat,
