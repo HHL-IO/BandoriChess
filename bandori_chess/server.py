@@ -4,7 +4,7 @@ from __future__ import annotations
 import base64
 import io
 import wave
-from bandori_chess.local_voice import LocalVoice, on_battery
+from bandori_chess.local_voice import LocalVoice, Superseded, on_battery
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -268,6 +268,7 @@ def create_http_server(
                 body = self._read_json_body()
 
                 if path == "/api/game/new":
+                    app.local_voice.cancel()
                     state = app.session.new_game(
                         character=str(body.get("character") or app.session.character),
                         costume=str(body.get("costume") or ""),
@@ -417,6 +418,9 @@ def create_http_server(
                     return
 
                 self._send_json({"ok": False, "error": f"Unknown endpoint: {path}"}, status=404)
+            except Superseded:
+                self.send_response(HTTPStatus.NO_CONTENT)
+                self.end_headers()
             except ValueError as exc:
                 self._send_json({"ok": False, "error": str(exc)}, status=400)
             except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):

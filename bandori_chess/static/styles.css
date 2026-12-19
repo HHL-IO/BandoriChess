@@ -1576,6 +1576,7 @@ body.portrait-on .speech-bubble {
 
 .move-inspector {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 10px;
@@ -1587,6 +1588,7 @@ body.portrait-on .speech-bubble {
 
 .inspector-left {
   display: flex;
+  flex: 1 1 210px;
   align-items: center;
   gap: 9px;
   min-width: 0;
@@ -1601,6 +1603,7 @@ body.portrait-on .speech-bubble {
   display: flex;
   gap: 6px;
   flex-shrink: 0;
+  margin-left: auto;
 }
 
 .cls-pill {

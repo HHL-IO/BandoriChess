@@ -353,3 +353,106 @@ class BandoriChessTestSuite(unittest.TestCase):
             self.assertEqual(session.serialize_state()["table_mood"], state["table_mood"])
         finally:
             self._post("/api/llm/settings", {"llm_api_url":""})
+
+    def test_16_local_voice_supersedes_stale_request_without_cloud_fallback(self):
+        import io
+        import subprocess
+        import urllib.error
+        import wave
+        from bandori_chess import local_voice
+
+        buf = io.BytesIO()
+        with wave.open(buf, "wb") as w:
+            w.setnchannels(1)
+            w.setsampwidth(2)
+            w.setframerate(24000)
+            w.writeframes(b"\x00\x00" * 2400)
+        sample_wav = buf.getvalue()
+        worker_code = (
+            "import json,queue,sys,threading,time\n"
+            f"WAV={sample_wav!r}\n"
+            "out=sys.stdout.buffer; jobs=queue.Queue(); cancel={'u':0}\n"
+            "def rd():\n"
+            "  for ln in sys.stdin.buffer:\n"
+            "    m=json.loads(ln)\n"
+            "    if m[0]=='cancel': cancel['u']=max(cancel['u'],int(m[1]))\n"
+            "    else: jobs.put(m)\n"
+            "  jobs.put(None)\n"
+            "threading.Thread(target=rd,daemon=True).start()\n"
+            "while (m:=jobs.get()) is not None:\n"
+            "  _,job,txt,*_=m\n"
+            "  if 'SLOW' in txt:\n"
+            "    t=time.monotonic()\n"
+            "    while job>cancel['u'] and time.monotonic()-t<10: time.sleep(0.02)\n"
+            "  if job<=cancel['u']: out.write(b'0\\n')\n"
+            "  else: out.write(f'{len(WAV)}\\n'.encode()+WAV)\n"
+            "  out.flush()\n"
+        )
+        ref = Path(tempfile.NamedTemporaryFile(dir=PROJECT_ROOT / ".runtime", delete=False).name)
+        self.addCleanup(ref.unlink, missing_ok=True)
+        spawned = []
+
+        def fake_ensure():
+            lv = self.app.local_voice
+            if lv.worker and lv.worker.poll() is None:
+                return lv.worker
+            lv._stop()
+            lv.worker = subprocess.Popen(
+                [sys.executable, "-I", "-B", "-u", "-c", worker_code],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            )
+            spawned.append(lv.worker)
+            return lv.worker
+
+        self._post("/api/voice/settings", {"provider": "local", "enabled": True, "language": "Chinese"})
+        self.addCleanup(self._post, "/api/voice/settings", {"provider": "cloud"})
+        with (
+            patch.object(local_voice, "installed", return_value=True),
+            patch.object(local_voice, "on_battery", return_value=False),
+            patch("bandori_chess.server.on_battery", return_value=False),
+            patch.object(self.app.local_voice, "_ensure_worker", side_effect=fake_ensure),
+            patch.object(self.app.tts_cloner, "_find_ref_audio", return_value=("r", ref, "参考")),
+            patch.object(self.app.tts_cloner, "synthesize", side_effect=AssertionError("cloud fallback forbidden")),
+        ):
+            def speak_raw(text: str) -> tuple[int, bytes, str]:
+                req = urllib.request.Request(
+                    self.base_url + "/api/tts/speak",
+                    data=json.dumps({"character": self.player, "text": text}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                try:
+                    with urllib.request.urlopen(req, timeout=15) as r:
+                        return r.status, r.read(), r.headers.get("X-Audio-Source", "")
+                except urllib.error.HTTPError as e:
+                    return e.code, e.read(), ""
+
+            first_res = []
+            t1 = threading.Thread(target=lambda: first_res.append(speak_raw("SLOW 第一句旧台词")))
+            t1.start()
+            while not spawned:
+                threading.Event().wait(0.02)
+            threading.Event().wait(0.1)
+            status2, body2, src2 = speak_raw("第二句新台词")
+            t1.join(timeout=5)
+            self.assertEqual(first_res[0][0], 204)
+            self.assertEqual(first_res[0][1], b"")
+            self.assertEqual((status2, src2, body2[:4]), (200, "local", b"RIFF"))
+
+            # Starting a new game also cancels stale in-flight synthesis without killing the worker.
+            second_res = []
+            t2 = threading.Thread(target=lambda: second_res.append(speak_raw("SLOW 上一局尾句")))
+            t2.start()
+            threading.Event().wait(0.1)
+            self._post("/api/game/new", {"character": self.player, "commentary_mode": "quiet"})
+            t2.join(timeout=5)
+            self.assertEqual(second_res[0][0], 204)
+            self.assertIsNone(spawned[-1].poll())
+
+            # Failure (>500 chars) returns 400 and never calls cloud TTS.
+            bad_status, _, _ = speak_raw("超" * 505)
+            self.assertEqual(bad_status, 400)
+
+            # Switching back to cloud stops the local worker process.
+            self._post("/api/voice/settings", {"provider": "cloud"})
+            self.assertIsNotNone(spawned[-1].poll())

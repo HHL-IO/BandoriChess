@@ -117,7 +117,7 @@ BandoriChess/
 │   ├── build.mjs               # WebGL2 Cubism 运行库构建脚本
 │   └── public/                 # 编译产物 runtime.js、第三方声明与原创模型「小凛 (lin)」
 ├── tools/                      # 头像截图生成、自动化浏览器冒烟与白名单源码打包
-└── tests/                      # 15 项全链路离线回归测试
+└── tests/                      # 16 项全链路离线回归测试
 ```
 
 </details>

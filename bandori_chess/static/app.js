@@ -750,9 +750,11 @@
     const badge = $("inspBadge");
     badge.textContent = `${viewedMove.badge} ${viewedMove.label_zh}`;
     badge.style.background = viewedMove.color || "#666";
+    // Book/best-class moves lose nothing, so name the engine's pick without implying an error.
+    const noLoss = ["book", "best", "brilliant", "great"].includes(viewedMove.classification);
     const bestInfo =
       viewedMove.best_move_san && viewedMove.best_move_san !== viewedMove.san
-        ? `，最佳应是 ${viewedMove.best_move_san}`
+        ? `，${noLoss ? "引擎首选" : "最佳应是"} ${viewedMove.best_move_san}`
         : "";
     $("inspText").textContent = `第 ${viewedMove.ply} 手 ${viewedMove.san} · 准确度 ${viewedMove.accuracy}%${bestInfo}`;
   }
@@ -1662,7 +1664,7 @@
         const source = resp.headers.get("X-Audio-Source");
         line.trace.record.source = ["cache", "synthesis", "offline", "local"].includes(source) ? source : "unknown";
       }
-      if (seq !== App.voiceSeq || payload.character !== App.state?.character) return;
+      if (!blob.size || seq !== App.voiceSeq || payload.character !== App.state?.character) return;
       const spoken = resp.headers.get("X-Speech-Text");
       if (onSample && spoken) {
         try { onSample(decodeURIComponent(escape(atob(spoken)))); } catch (_) {}
