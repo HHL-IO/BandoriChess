@@ -25,6 +25,7 @@ from bandori_chess.review_engine import (
     ChessEngineService,
     cp_to_win_pct,
     format_eval_text,
+    lines_to_eval_dict,
 )
 
 
@@ -124,6 +125,8 @@ class ChessGameSession:
         self.chat_history: list[dict[str, Any]] = []
         # Position analyses reused across repeated reviews of the same game, keyed by FEN.
         self._review_cache: dict[str, Any] = {}
+        # Live turn MultiPV cache so pos2 of turn N serves as pos0 of turn N+1 without re-searching.
+        self._live_lines_cache: dict[str, list[dict[str, Any]]] = {}
         self.latest_eval: dict[str, Any] = {
             "white_cp": 20,
             "white_mate": None,
@@ -136,6 +139,7 @@ class ChessGameSession:
         self.custom_result: dict[str, Any] | None = None  # resign / agreed draw / timeout
         self.drill_target: dict[str, Any] | None = None
         self.last_review: dict[str, Any] | None = None
+        self._review_progress: dict[str, Any] = {"active": False, "done": 0, "total": 0, "revision": -1}
         self.pending_commentary: dict[str, Any] | None = None
         self._moods: dict[int, TableMood] = {}
         self._revision = 0
@@ -201,16 +205,22 @@ class ChessGameSession:
             self.clocks = None
             self.chat_history = []
             self._review_cache = {}
+            self._live_lines_cache = {}
             self.custom_result = None
             self.drill_target = None
             self.last_review = None
             self.pending_commentary = None
             self.latest_eval = self.engine.evaluate_position(self.board, time_limit=0.05, depth=10)
+            self._cache_live_lines_unlocked(self.board.fen(), self.latest_eval.get("lines"))
 
             # If AI plays first (e.g. user chose Black), execute AI's opening move right away
             ai_color = not self.user_color
             if not self.board.is_game_over() and self.board.turn == ai_color:
-                self._play_ai_turn_unlocked()
+                ai_rec, pos2_lines = self._play_ai_turn_unlocked(
+                    pre_lines=self._live_lines_cache.get(self.board.fen())
+                )
+                if pos2_lines and not self.is_finished():
+                    self.latest_eval = lines_to_eval_dict(self.board, pos2_lines)
 
             if generate_greeting:
                 coach_intro = ""
@@ -272,9 +282,36 @@ class ChessGameSession:
                 self.move_records
                 and self.move_records[-1]["classification"] in ("mistake", "blunder")
             )
+            pos0_fen = self.board.fen()
+            pos0_lines = self._live_lines_cache.get(pos0_fen)
+            if not pos0_lines:
+                pos0_lines = self.engine.analyze_multipv(self.board, multipv=3, time_limit=0.06, depth=11)
+                self._cache_live_lines_unlocked(pos0_fen, pos0_lines)
+
+            pos1_board = self.board.copy()
+            pos1_board.push(move)
+            ai_choice: dict[str, Any] | None = None
+            if not pos1_board.is_game_over() and pos1_board.turn != self.user_color:
+                persona_ai = self.catalog.get(self.character)
+                rel_ai = self.bridge.get_relationship_snapshot(self.character)
+                ai_choice = self.engine.choose_persona_move(
+                    pos1_board,
+                    persona_ai,
+                    custom_elo=self.custom_elo,
+                    relationship_state=rel_ai,
+                    force_repertoire=self.opening_coach,
+                    include_eval=False,
+                )
+            pos1_lines = (ai_choice or {}).get("pre_lines")
+            if not pos1_lines:
+                pos1_lines = self.engine.analyze_multipv(pos1_board, multipv=3, time_limit=0.05, depth=11)
+            self._cache_live_lines_unlocked(pos1_board.fen(), pos1_lines)
+
             user_cls = self.engine.classify_move(
                 self.board,
                 move,
+                pre_lines=pos0_lines,
+                post_lines=pos1_lines,
                 prev_move_was_opponent_error=prev_opp_err,
                 time_limit=0.06,
                 depth=11,
@@ -314,23 +351,26 @@ class ChessGameSession:
                 self._last_opening_tip = ""
 
             ai_rec = None
+            pos2_lines = None
             if not self.is_finished() and self.board.turn != self.user_color:
-                ai_rec = self._play_ai_turn_unlocked()
+                ai_rec, pos2_lines = self._play_ai_turn_unlocked(choice=ai_choice, pre_lines=pos1_lines)
 
             if self.move_records:
-                last = self.move_records[-1]
-                self.latest_eval = {
-                    "white_cp": last["white_cp"],
-                    "white_mate": last["white_mate"],
-                    "eval_text": last["eval_text"],
-                    "white_win_pct": last["white_win_pct"],
-                    "best_move_uci": "",
-                    "best_move_san": "",
-                    "pv_san": last.get("pv_san") or [],
-                }
-                if not self.is_finished():
-                    quick_ev = self.engine.evaluate_position(self.board, time_limit=0.04, depth=9)
-                    self.latest_eval = quick_ev
+                if pos2_lines and not self.is_finished():
+                    self.latest_eval = lines_to_eval_dict(self.board, pos2_lines)
+                elif not self.is_finished():
+                    self.latest_eval = lines_to_eval_dict(self.board, pos1_lines)
+                else:
+                    last = self.move_records[-1]
+                    self.latest_eval = {
+                        "white_cp": last["white_cp"],
+                        "white_mate": last["white_mate"],
+                        "eval_text": last["eval_text"],
+                        "white_win_pct": last["white_win_pct"],
+                        "best_move_uci": "",
+                        "best_move_san": "",
+                        "pv_san": last.get("pv_san") or [],
+                    }
 
             drill_commentary = None
             if prev_len == 0 and self.drill_target and self.drill_target.get("status") == "active":
@@ -369,17 +409,42 @@ class ChessGameSession:
     def _rewind_moods(self) -> None:
         self._moods = {n: mood for n, mood in self._moods.items() if n <= len(self.move_records)}
 
-    def _play_ai_turn_unlocked(self) -> dict[str, Any]:
-        persona = self.catalog.get(self.character)
-        rel = self.bridge.get_relationship_snapshot(self.character)
-        choice = self.engine.choose_persona_move(
-            self.board,
-            persona,
-            custom_elo=self.custom_elo,
-            relationship_state=rel,
-            force_repertoire=self.opening_coach,
-        )
+    def _cache_live_lines_unlocked(self, fen: str, lines: list[dict[str, Any]] | None) -> None:
+        if not fen or not lines:
+            return
+        if len(self._live_lines_cache) >= 24 and fen not in self._live_lines_cache:
+            self._live_lines_cache.pop(next(iter(self._live_lines_cache)))
+        self._live_lines_cache[fen] = lines
+
+    def _play_ai_turn_unlocked(
+        self,
+        *,
+        choice: dict[str, Any] | None = None,
+        pre_lines: list[dict[str, Any]] | None = None,
+    ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        if choice is None:
+            persona = self.catalog.get(self.character)
+            rel = self.bridge.get_relationship_snapshot(self.character)
+            choice = self.engine.choose_persona_move(
+                self.board,
+                persona,
+                custom_elo=self.custom_elo,
+                relationship_state=rel,
+                force_repertoire=self.opening_coach,
+                pre_lines=pre_lines,
+                include_eval=False,
+            )
+        ai_pre_lines = pre_lines or choice.get("pre_lines")
+        if not ai_pre_lines:
+            ai_pre_lines = self.engine.analyze_multipv(self.board, multipv=3, time_limit=0.05, depth=10)
+        self._cache_live_lines_unlocked(self.board.fen(), ai_pre_lines)
+
         ai_move: chess.Move = choice["move"]
+        after_ai = self.board.copy()
+        after_ai.push(ai_move)
+        pos2_lines = self.engine.analyze_multipv(after_ai, multipv=3, time_limit=0.05, depth=10)
+        self._cache_live_lines_unlocked(after_ai.fen(), pos2_lines)
+
         prev_opp_err = bool(
             self.move_records
             and self.move_records[-1]["classification"] in ("mistake", "blunder")
@@ -387,13 +452,15 @@ class ChessGameSession:
         ai_cls = self.engine.classify_move(
             self.board,
             ai_move,
+            pre_lines=ai_pre_lines,
+            post_lines=pos2_lines,
             prev_move_was_opponent_error=prev_opp_err,
             time_limit=0.05,
             depth=10,
         )
         self.board.push(ai_move)
         self.move_records.append(ai_cls)
-        return ai_cls
+        return ai_cls, pos2_lines
 
     def _decide_turn_commentary_unlocked(
         self,
@@ -565,6 +632,7 @@ class ChessGameSession:
                 raise ValueError("对局已结束")
             ev = self.engine.evaluate_position(self.board, time_limit=0.10, depth=13)
             self.latest_eval = ev
+            self._cache_live_lines_unlocked(self.board.fen(), ev.get("lines"))
             character = self.character
             board_ctx = self.build_llm_board_context()
             history_copy = list(self.chat_history)
@@ -611,6 +679,7 @@ class ChessGameSession:
             if self.drill_target and not self.move_records:
                 self.drill_target = {**self.drill_target, "status": "active", "played_san": ""}
             self.latest_eval = self.engine.evaluate_position(self.board, time_limit=0.05, depth=10)
+            self._cache_live_lines_unlocked(self.board.fen(), self.latest_eval.get("lines"))
             self.pending_commentary = {
                 "type": "takeback",
                 "event_key": "takeback",
@@ -648,6 +717,7 @@ class ChessGameSession:
             if not self.board.is_game_over() and self.board.turn != self.user_color:
                 self._play_ai_turn_unlocked()
             self.latest_eval = self.engine.evaluate_position(self.board, time_limit=0.05, depth=10)
+            self._cache_live_lines_unlocked(self.board.fen(), self.latest_eval.get("lines"))
             self._save_snapshot_unlocked()
             return self.serialize_state()
 
@@ -816,10 +886,19 @@ class ChessGameSession:
             # previous board and must not leak into this one. Keep it consistent with
             # new_game(), which resets both chat_history and pending_commentary.
             self.chat_history = []
+            self._live_lines_cache = {}
             self.pending_commentary = None
             self.latest_eval = self.engine.evaluate_position(self.board, time_limit=0.05, depth=10)
+            self._cache_live_lines_unlocked(self.board.fen(), self.latest_eval.get("lines"))
             self._save_snapshot_unlocked()
             return self.serialize_state()
+
+    def get_review_progress(self) -> dict[str, Any]:
+        with self._lock:
+            p = self._review_progress
+            if not p.get("active") or p.get("revision") != self._revision:
+                return {"active": False, "done": 0, "total": 0}
+            return {"active": True, "done": int(p.get("done", 0)), "total": int(p.get("total", 0))}
 
     def run_game_review(self) -> dict[str, Any]:
         with self._lock:
@@ -828,10 +907,33 @@ class ChessGameSession:
             character = self.character
             revision = self._revision
             cache = self._review_cache
+            self._review_progress = {
+                "active": True,
+                "done": 0,
+                "total": len(ucis) + 1,
+                "revision": revision,
+            }
 
-        review = self.engine.review_full_game(
-            ucis, start_fen=start_fen, time_per_pos=None, depth=REVIEW_DEPTH, existing_cache=cache
-        )
+        def _on_progress(done: int, total: int) -> None:
+            with self._lock:
+                if self._review_progress.get("revision") == revision:
+                    self._review_progress["done"] = done
+                    self._review_progress["total"] = total
+
+        try:
+            review = self.engine.review_full_game(
+                ucis,
+                start_fen=start_fen,
+                time_per_pos=None,
+                depth=REVIEW_DEPTH,
+                existing_cache=cache,
+                on_progress=_on_progress,
+                should_cancel=lambda: self._revision != revision,
+            )
+        finally:
+            with self._lock:
+                if self._review_progress.get("revision") == revision:
+                    self._review_progress = {"active": False, "done": 0, "total": 0, "revision": -1}
 
         with self._lock:
             if revision != self._revision:

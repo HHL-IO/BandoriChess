@@ -13,6 +13,7 @@ FIELDS = {
     "chess_sfx_volume", "chess_llm_disable_thinking",
 }
 _lock = RLock()
+_file_cache: dict[Path, tuple[int, int, dict]] = {}
 
 
 class ConfigManager:
@@ -23,8 +24,21 @@ class ConfigManager:
 
     def load(self):
         with _lock:
-            values = json.loads(self.path.read_text("utf-8-sig")) if self.path.exists() else {}
+            key = self.path.resolve()
+            try:
+                st = self.path.stat()
+            except FileNotFoundError:
+                _file_cache.pop(key, None)
+                self._values = {}
+                return self
+            sig = (st.st_mtime_ns, st.st_size)
+            cached = _file_cache.get(key)
+            if cached is not None and cached[:2] == sig:
+                self._values = dict(cached[2])
+                return self
+            values = json.loads(self.path.read_text("utf-8-sig"))
             self._values = {k: v for k, v in values.items() if k in FIELDS}
+            _file_cache[key] = (sig[0], sig[1], dict(self._values))
         return self
 
     def get(self, key, default=None):
@@ -49,6 +63,8 @@ class ConfigManager:
                 fh.flush()
                 os.fsync(fh.fileno())
             tmp.replace(self.path)
+            st = self.path.stat()
+            _file_cache[self.path.resolve()] = (st.st_mtime_ns, st.st_size, dict(self._values))
             self._changes.clear()
 
     def flush_save(self):

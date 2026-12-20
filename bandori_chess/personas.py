@@ -97,6 +97,7 @@ class PersonaCatalog:
     def __init__(self, assets: Path, profiles: list[dict], outfits: dict):
         self.assets = assets
         self.outfits = outfits
+        self._lore_cache: dict[str, tuple[tuple, str]] = {}
         self._personas = {p["character"]: ChessPersona(**p) for p in profiles if p["character"] in outfits}
         if not self._personas:
             self._personas["lin"] = ChessPersona(
@@ -112,8 +113,16 @@ class PersonaCatalog:
         return self._personas[character]
 
     def lore(self, character: str) -> str:
-        folder = self.assets / "characters" / self.get(character).character
-        return "\n".join(f.read_text("utf-8-sig") for f in (folder / "soul.md", folder / "profile.md") if f.is_file())
+        char_id = self.get(character).character
+        folder = self.assets / "characters" / char_id
+        files = (folder / "soul.md", folder / "profile.md")
+        sig = tuple((f.stat().st_mtime_ns, f.stat().st_size) if f.is_file() else None for f in files)
+        cached = self._lore_cache.get(char_id)
+        if cached is not None and cached[0] == sig:
+            return cached[1]
+        text = "\n".join(f.read_text("utf-8-sig") for f, s in zip(files, sig) if s is not None)
+        self._lore_cache[char_id] = (sig, text)
+        return text
 
     def costumes(self, character: str) -> dict[str, str]:
         return {x["id"]: x["name"] for x in self.outfits.get(character, [])}

@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 import random
 import threading
-from typing import Any
+from typing import Any, Callable
 
 import chess
 import chess.engine
@@ -370,22 +370,7 @@ class ChessEngineService:
 
     def evaluate_position(self, board: chess.Board, *, time_limit: float = 0.06, depth: int = 11) -> dict[str, Any]:
         lines = self.analyze_multipv(board, multipv=3, time_limit=time_limit, depth=depth)
-        top = lines[0]
-        w_cp, w_mate = top["white_cp"], top["white_mate"]
-        pv_moves = top["pv"]
-        best_uci = pv_moves[0].uci() if pv_moves else ""
-        best_san = board.san(pv_moves[0]) if pv_moves and pv_moves[0] in board.legal_moves else ""
-        pv_san = _pv_to_san_list(board, pv_moves[:6])
-        return {
-            "white_cp": w_cp,
-            "white_mate": w_mate,
-            "eval_text": format_eval_text(w_cp, w_mate),
-            "white_win_pct": round(cp_to_win_pct(w_cp, w_mate), 2),
-            "best_move_uci": best_uci,
-            "best_move_san": best_san,
-            "pv_san": pv_san,
-            "lines": lines,
-        }
+        return lines_to_eval_dict(board, lines)
 
     def choose_persona_move(
         self,
@@ -395,6 +380,8 @@ class ChessEngineService:
         custom_elo: int | None = None,
         relationship_state: dict[str, Any] | None = None,
         force_repertoire: bool = False,
+        pre_lines: list[dict[str, Any]] | None = None,
+        include_eval: bool = True,
         rng: random.Random | None = None,
     ) -> dict[str, Any]:
         """Select a move blending Stockfish strength with the anime girl's personality & Elo."""
@@ -431,9 +418,11 @@ class ChessEngineService:
             book_move = OPENING_BOOK.pick_repertoire_move(board, pref_ecos, rng=rng)
             if book_move is not None and book_move in board.legal_moves:
                 san = board.san(book_move)
-                after = board.copy()
-                after.push(book_move)
-                ev = self.evaluate_position(after, time_limit=0.05, depth=10)
+                ev = None
+                if include_eval:
+                    after = board.copy()
+                    after.push(book_move)
+                    ev = self.evaluate_position(after, time_limit=0.05, depth=10)
                 return {
                     "move": book_move,
                     "uci": book_move.uci(),
@@ -444,18 +433,23 @@ class ChessEngineService:
                     "is_sacrifice": False,
                     "effective_elo": effective_elo,
                     "eval": ev,
+                    "pre_lines": pre_lines,
                 }
 
         # 2. MultiPV Engine Search scaled by Elo
         search_depth = max(3, min(16, int((effective_elo - 400) / 140) + 4))
         search_time = max(0.04, min(0.35, 0.04 + (effective_elo - 600) / 8000.0))
         multipv_count = 8 if effective_elo < 1500 else 6
-        lines = self.analyze_multipv(
-            board,
-            multipv=multipv_count,
-            time_limit=search_time,
-            depth=search_depth,
-        )
+        need_k = max(1, min(multipv_count, len(legal_moves)))
+        if pre_lines is not None and len(pre_lines) >= need_k:
+            lines = pre_lines
+        else:
+            lines = self.analyze_multipv(
+                board,
+                multipv=multipv_count,
+                time_limit=search_time,
+                depth=search_depth,
+            )
 
         mover = board.turn
         opp_king_sq = board.king(not mover)
@@ -548,9 +542,11 @@ class ChessEngineService:
                 _, chosen, meta = candidates[0]
 
         san = board.san(chosen)
-        after_board = board.copy()
-        after_board.push(chosen)
-        ev = self.evaluate_position(after_board, time_limit=0.05, depth=10)
+        ev = None
+        if include_eval:
+            after_board = board.copy()
+            after_board.push(chosen)
+            ev = self.evaluate_position(after_board, time_limit=0.05, depth=10)
 
         return {
             "move": chosen,
@@ -562,6 +558,7 @@ class ChessEngineService:
             "is_sacrifice": bool(meta.get("is_sacrifice")),
             "effective_elo": effective_elo,
             "eval": ev,
+            "pre_lines": lines,
         }
 
     def classify_move(
@@ -710,6 +707,8 @@ class ChessEngineService:
         existing_cache: dict[int, dict[str, Any]] | None = None,
         time_per_pos: float | None = None,
         depth: int = 11,
+        on_progress: Callable[[int, int], None] | None = None,
+        should_cancel: Callable[[], bool] | None = None,
     ) -> dict[str, Any]:
         """Run full Chess.com-style Game Review across all plies of a game.
 
@@ -737,15 +736,22 @@ class ChessEngineService:
         # would silently hand back a fresh dict and never populate the caller's.
         cache = existing_cache if existing_cache is not None else {}
         pos_lines: list[list[dict[str, Any]]] = []
-        for pos in positions:
+        total_pos = len(positions)
+        for pos_idx, pos in enumerate(positions):
+            if should_cancel is not None and should_cancel():
+                raise ValueError("棋局已变化，已取消旧复盘")
             fen = pos.fen()
             cached = cache.get(fen)
             if isinstance(cached, dict) and cached.get("lines"):
                 pos_lines.append(cached["lines"])
+                if on_progress is not None:
+                    on_progress(pos_idx + 1, total_pos)
                 continue
             lines = self.analyze_multipv(pos, multipv=3, time_limit=time_per_pos, depth=depth)
             pos_lines.append(lines)
             cache[fen] = {"lines": lines}
+            if on_progress is not None:
+                on_progress(pos_idx + 1, total_pos)
 
         timeline: list[dict[str, Any]] = []
         counts: dict[str, dict[str, int]] = {
@@ -820,6 +826,25 @@ class ChessEngineService:
 def subprocess_mod():
     import subprocess
     return subprocess
+
+
+def lines_to_eval_dict(board: chess.Board, lines: list[dict[str, Any]]) -> dict[str, Any]:
+    top = lines[0]
+    w_cp, w_mate = top["white_cp"], top["white_mate"]
+    pv_moves = top["pv"]
+    best_uci = pv_moves[0].uci() if pv_moves else ""
+    best_san = board.san(pv_moves[0]) if pv_moves and pv_moves[0] in board.legal_moves else ""
+    pv_san = _pv_to_san_list(board, pv_moves[:6])
+    return {
+        "white_cp": w_cp,
+        "white_mate": w_mate,
+        "eval_text": format_eval_text(w_cp, w_mate),
+        "white_win_pct": round(cp_to_win_pct(w_cp, w_mate), 2),
+        "best_move_uci": best_uci,
+        "best_move_san": best_san,
+        "pv_san": pv_san,
+        "lines": lines,
+    }
 
 
 def _pv_to_san_list(board: chess.Board, moves: list[chess.Move]) -> list[str]:

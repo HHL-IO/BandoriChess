@@ -194,8 +194,14 @@ class BandoriChessApp:
     def close(self):
         self.web_models.close()
         self.engine.close()
+        self.bridge.close()
         self.tts_cloner.close()
         self.local_voice.close()
+
+
+class _ChessHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
+    block_on_close = False
 
 
 def create_http_server(
@@ -205,6 +211,14 @@ def create_http_server(
 ) -> ThreadingHTTPServer:
     class Handler(BaseHTTPRequestHandler):
         server_version = "BandoriChess/1.0"
+        protocol_version = "HTTP/1.1"
+        timeout = 15
+
+        def handle_one_request(self) -> None:
+            try:
+                super().handle_one_request()
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                self.close_connection = True
 
         def log_message(self, fmt: str, *args: Any) -> None:
             # Keep console clean unless debug env is set
@@ -328,6 +342,10 @@ def create_http_server(
                 if path == "/api/archive":
                     archive = app.bridge.relationships.list_archive()
                     self._send_json({"ok": True, **archive})
+                    return
+
+                if path == "/api/game/review_status":
+                    self._send_json({"ok": True, "progress": app.session.get_review_progress()})
                     return
 
                 if path.startswith("/api/avatar/"):
@@ -583,7 +601,7 @@ def create_http_server(
             except Exception as exc:
                 self._send_json({"ok": False, "error": str(exc)}, status=500)
 
-    return ThreadingHTTPServer((host, port), Handler)
+    return _ChessHTTPServer((host, port), Handler)
 
 
 def render_character_avatar_svg(app: BandoriChessApp, character: str, action: str = "smile") -> bytes:

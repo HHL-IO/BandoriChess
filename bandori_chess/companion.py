@@ -4,9 +4,9 @@ from urllib.parse import urlsplit
 import json
 from pathlib import Path
 import re
-import urllib.error
-import urllib.request
 from typing import Any
+
+import requests
 from .llm_api_compat import (
     chat_completions_api_url,
     openai_compat_headers,
@@ -112,6 +112,14 @@ class Companion:
         self.catalog = catalog
         self.config_path = config_path
         self.relationships = Relationships(runtime / "chess.db")
+        self._direct_http = requests.Session()
+        self._direct_http.trust_env = False
+        self._proxied_http = requests.Session()
+        self._proxied_http.trust_env = True
+
+    def close(self) -> None:
+        self._direct_http.close()
+        self._proxied_http.close()
 
     def load_config(self):
         return ConfigManager(self.config_path).load()
@@ -662,7 +670,7 @@ class Companion:
             host == domain or host.endswith("." + domain)
             for domain in ("deepseek.com", "siliconflow.cn", "modelscope.cn")
         )
-        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}) if direct else urllib.request.ProxyHandler())
+        http_session = self._direct_http if direct else self._proxied_http
 
         if api_mode == "responses":
             target_url = responses_api_url(api_url)
@@ -682,14 +690,15 @@ class Companion:
             }
             if disable_thinking:
                 body["reasoning"] = {"effort": "none"}
-            req = urllib.request.Request(
+            resp = http_session.post(
                 target_url,
                 data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
                 headers=headers,
-                method="POST",
+                timeout=45,
             )
-            with opener.open(req, timeout=45) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
+            if resp.status_code >= 400:
+                raise RuntimeError(f"HTTP {resp.status_code}")
+            data = resp.json()
             finish = str(data.get("status") or "")
             if isinstance(data.get("incomplete_details"), dict):
                 finish = "length"
@@ -718,22 +727,20 @@ class Companion:
             if attempt == 0 and no_think:
                 body.update(no_think)
             body = sanitize_chat_body_for_url(body, target_url)
-            req = urllib.request.Request(
+            resp = http_session.post(
                 target_url,
                 data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
                 headers=headers,
-                method="POST",
+                timeout=45,
             )
-            try:
-                with opener.open(req, timeout=45) as resp:
-                    data = json.loads(resp.read().decode("utf-8"))
-                break
-            except urllib.error.HTTPError as exc:
-                last_exc = RuntimeError(f"HTTP {exc.code}")
-                # A 400 on the first try means the provider rejects the thinking switch; retry plain.
-                if attempt == 0 and no_think and exc.code in (400, 422):
+            if resp.status_code >= 400:
+                last_exc = RuntimeError(f"HTTP {resp.status_code}")
+                # A 400/422 on the first try means the provider rejects the thinking switch; retry plain.
+                if attempt == 0 and no_think and resp.status_code in (400, 422):
                     continue
-                raise last_exc from exc
+                raise last_exc
+            data = resp.json()
+            break
         else:
             raise last_exc or RuntimeError("LLM request failed")
 

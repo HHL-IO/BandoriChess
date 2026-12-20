@@ -944,3 +944,124 @@ class BandoriChessTestSuite(unittest.TestCase):
             self.assertEqual(wardrobe["costume"], chosen)
         after_bytes = cfg_file.read_bytes() if cfg_file.is_file() else None
         self.assertEqual(before_bytes, after_bytes, "Wardrobe prefs live in chess.db, never touching config.json")
+
+    def test_35_live_move_deduplicates_engine_searches(self):
+        self._post("/api/game/new", {"character": self.player, "user_color": "white", "commentary_mode": "quiet"})
+        with patch.object(self.app.engine, "analyze_multipv", wraps=self.app.engine.analyze_multipv) as spy:
+            st1 = self._post("/api/game/move", {"from": "e2", "to": "e4"})["state"]
+            first_turn_calls = spy.call_count
+            self.assertLessEqual(first_turn_calls, 2, f"Expected <=2 searches per turn, got {first_turn_calls}")
+
+            # Next turn reuses pos2 from turn 1 as pos0, keeping searches <=2 again
+            legal_src, targets = next((sq, mv) for sq, mv in st1["legal_moves"].items() if mv)
+            self._post("/api/game/move", {"from": legal_src, "to": targets[0]["to"]})
+            second_turn_calls = spy.call_count - first_turn_calls
+            self.assertLessEqual(second_turn_calls, 2, f"Expected <=2 searches on turn 2, got {second_turn_calls}")
+
+    def test_36_http11_keep_alive_reuses_single_socket_and_caches_config_lore(self):
+        import http.client
+        from bandori_chess.personas import PersonaCatalog
+        from bandori_chess.settings import ConfigManager
+
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        try:
+            sock_ids = []
+            for path in ("/api/health", "/app.js", "/api/game/review_status"):
+                conn.request("GET", path)
+                resp = conn.getresponse()
+                resp.read()
+                self.assertEqual(resp.version, 11)
+                self.assertEqual(resp.status, 200)
+                sock_ids.append(id(conn.sock))
+            self.assertEqual(len(set(sock_ids)), 1, "HTTP/1.1 Keep-Alive must reuse the same socket")
+        finally:
+            conn.close()
+
+        with tempfile.TemporaryDirectory(dir=PROJECT_ROOT / ".runtime") as tmp:
+            root = Path(tmp)
+            cfg_path = root / "config.json"
+            cfg_path.write_text('{"user_name": "rin"}', encoding="utf-8")
+            self.assertEqual(ConfigManager(cfg_path).load().get("user_name"), "rin")
+            with patch.object(Path, "read_text", side_effect=AssertionError("unchanged config must hit cache")):
+                self.assertEqual(ConfigManager(cfg_path).load().get("user_name"), "rin")
+            cfg_path.write_text('{"user_name": "soyo_fan"}', encoding="utf-8")
+            self.assertEqual(ConfigManager(cfg_path).load().get("user_name"), "soyo_fan")
+
+            soul_dir = root / "characters" / "lin"
+            soul_dir.mkdir(parents=True)
+            soul_file = soul_dir / "soul.md"
+            soul_file.write_text("v1 lore", encoding="utf-8")
+            cat = PersonaCatalog(root, [], {})
+            self.assertEqual(cat.lore("lin"), "v1 lore")
+            with patch.object(Path, "read_text", side_effect=AssertionError("unchanged lore must hit cache")):
+                self.assertEqual(cat.lore("lin"), "v1 lore")
+            soul_file.write_text("v2 updated lore", encoding="utf-8")
+            self.assertEqual(cat.lore("lin"), "v2 updated lore")
+
+    def test_37_llm_session_pool_retries_on_thinking_rejection_and_routes_proxy(self):
+        from types import SimpleNamespace
+
+        self.assertFalse(self.app.bridge._direct_http.trust_env)
+        self.assertTrue(self.app.bridge._proxied_http.trust_env)
+
+        bad_400 = SimpleNamespace(status_code=400, json=lambda: {"error": "unknown field"})
+        ok_200 = SimpleNamespace(
+            status_code=200,
+            json=lambda: {"choices": [{"message": {"content": "稳健的一步。[nod]"}, "finish_reason": "stop"}]},
+        )
+        with (
+            patch.object(self.app.bridge._direct_http, "post", side_effect=[bad_400, ok_200]) as direct_post,
+            patch.object(self.app.bridge._proxied_http, "post", side_effect=AssertionError("must bypass proxy")),
+        ):
+            text, finish = self.app.bridge._call_llm_sync(
+                api_url="https://api.deepseek.com/v1/chat/completions",
+                api_key="sk-test",
+                model_id="deepseek-chat",
+                api_mode="chat_completions",
+                messages=[{"role": "user", "content": "hi"}],
+                disable_thinking=True,
+            )
+            self.assertEqual((text, finish), ("稳健的一步。[nod]", "stop"))
+            self.assertEqual(direct_post.call_count, 2)
+
+        with (
+            patch.object(self.app.bridge._proxied_http, "post", return_value=ok_200) as proxied_post,
+            patch.object(self.app.bridge._direct_http, "post", side_effect=AssertionError("must use proxied pool")),
+        ):
+            text2, _ = self.app.bridge._call_llm_sync(
+                api_url="https://openrouter.ai/api/v1/chat/completions",
+                api_key="sk-test",
+                model_id="openai/gpt-4o-mini",
+                api_mode="chat_completions",
+                messages=[{"role": "user", "content": "hi"}],
+                disable_thinking=False,
+            )
+            self.assertEqual(text2, "稳健的一步。[nod]")
+            self.assertEqual(proxied_post.call_count, 1)
+
+    def test_38_game_review_reports_progress_and_aborts_immediately_on_new_game(self):
+        pgn = "1. e4 e5 2. Nf3 Nc6 3. Bb5 a6 4. Ba4 Nf6 5. O-O Be7 6. Re1 b5"
+        self._post("/api/game/import_pgn", {"pgn": pgn})
+        self.app.session._review_cache.clear()
+
+        orig_analyze = self.app.engine.analyze_multipv
+        seen_progress = []
+        calls = {"n": 0}
+
+        def hooked_analyze(board, **kwargs):
+            calls["n"] += 1
+            snap = self.app.session.get_review_progress()
+            seen_progress.append(dict(snap))
+            if calls["n"] == 2:
+                # Start a new game mid-review; review_full_game must stop before searching remaining 11 plies!
+                self.app.session.new_game(character=self.player, commentary_mode="quiet", generate_greeting=False)
+            return orig_analyze(board, **kwargs)
+
+        with patch.object(self.app.engine, "analyze_multipv", side_effect=hooked_analyze):
+            with self.assertRaisesRegex(ValueError, "棋局已变化"):
+                self.app.session.run_game_review()
+
+        self.assertTrue(any(p["active"] and p["total"] == 13 for p in seen_progress))
+        # new_game() itself makes at most 1 evaluate_position call; review stopped right after call #2!
+        self.assertLessEqual(calls["n"], 4)
+        self.assertFalse(self._get("/api/game/review_status")["progress"]["active"])

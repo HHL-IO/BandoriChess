@@ -252,7 +252,7 @@
     } finally {
       btn.disabled = false;
       btn.classList.remove("is-busy");
-      if (busyLabel && btn.textContent === busyLabel) btn.innerHTML = original;
+      if (busyLabel) btn.innerHTML = original;
     }
   }
 
@@ -2391,13 +2391,27 @@
     b1.classList.add("review-cta");
     await withButton(b1, "⏳ 正在逐手复盘…", async () =>
       withButton(b2, "⏳ 正在生成报告…", async () => {
+        const seq = App.gameSeq;
+        const pollTimer = setInterval(async () => {
+          try {
+            const { progress } = await apiGet("/api/game/review_status");
+            if (!progress?.active || seq !== App.gameSeq || !progress.total) return;
+            const pct = Math.min(99, Math.round((progress.done / progress.total) * 100));
+            const label = `⏳ 深度复盘 ${progress.done}/${progress.total} (${pct}%)…`;
+            if (b1?.disabled) b1.textContent = label;
+            if (b2?.disabled) b2.textContent = label;
+          } catch (_) {}
+        }, 320);
         try {
           const res = await apiPost("/api/game/review");
+          if (seq !== App.gameSeq) return;
           applyState(res.state);
           renderReviewPanel(res.review);
           toast("复盘报告已生成，点曲线或关键转折可以回看", "success");
         } catch (err) {
-          toast("复盘失败：" + err.message, "error");
+          if (seq === App.gameSeq) toast("复盘失败：" + err.message, "error");
+        } finally {
+          clearInterval(pollTimer);
         }
       })
     );
@@ -3207,6 +3221,30 @@
         toast("已选中棋谱，按 Ctrl+C 复制", "info");
       }
     };
+
+    const btnDownloadPgn = $("btnDownloadPgn");
+    if (btnDownloadPgn) {
+      btnDownloadPgn.onclick = () => {
+        const content = ($("txtPgnArea").value || App.state?.pgn || "").trim();
+        if (!content) {
+          toast("当前没有可导出的 PGN 棋谱", "warn");
+          return;
+        }
+        const day = new Date().toISOString().slice(0, 10).replace(/-/g, "");
+        const girl = (App.state?.character || "match").replace(/[^a-z0-9_]/gi, "");
+        const eco = (App.state?.opening?.eco || "A00").replace(/[^A-Z0-9]/gi, "") || "PGN";
+        const blob = new Blob([content + "\n"], { type: "application/x-chess-pgn;charset=utf-8" });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = `BandoriChess_${day}_${girl}_${eco}.pgn`;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+        toast("已下载 PGN 棋谱文件", "success", 2200);
+      };
+    }
 
     $("btnImportPgn").onclick = (e) => {
       const btn = e.currentTarget;
