@@ -5,6 +5,7 @@ from dataclasses import asdict
 from datetime import datetime
 import io
 import json
+import os
 from pathlib import Path
 import random
 import threading
@@ -131,6 +132,7 @@ class ChessGameSession:
             "pv_san": ["e4", "e5", "Nf3"],
         }
         self.custom_result: dict[str, Any] | None = None  # resign / agreed draw / timeout
+        self.drill_target: dict[str, Any] | None = None
         self.last_review: dict[str, Any] | None = None
         self.pending_commentary: dict[str, Any] | None = None
         self._moods: dict[int, TableMood] = {}
@@ -190,6 +192,7 @@ class ChessGameSession:
             self.chat_history = []
             self._review_cache = {}
             self.custom_result = None
+            self.drill_target = None
             self.last_review = None
             self.pending_commentary = None
             self.latest_eval = self.engine.evaluate_position(self.board, time_limit=0.05, depth=10)
@@ -237,6 +240,7 @@ class ChessGameSession:
             if move not in self.board.legal_moves:
                 raise ValueError(f"非法着法: {uci}")
 
+            prev_len = len(self.move_records)
             prev_opp_err = bool(
                 self.move_records
                 and self.move_records[-1]["classification"] in ("mistake", "blunder")
@@ -272,14 +276,28 @@ class ChessGameSession:
                     quick_ev = self.engine.evaluate_position(self.board, time_limit=0.04, depth=9)
                     self.latest_eval = quick_ev
 
+            drill_commentary = None
+            if prev_len == 0 and self.drill_target and self.drill_target.get("status") == "active":
+                drill_commentary = self._evaluate_drill_attempt_unlocked(user_cls, ai_rec)
+
             if ai_rec and not self.is_finished():
                 n = len(self.move_records)
-                self._moods[n] = turn_mood(
-                    self.catalog.get(self.character), self._moods.get(n - 2, TableMood()),
-                    user_cls, ai_rec, self.move_records[-4] if n >= 4 else None,
-                    self.move_records[-3] if n >= 3 else None, n // 2,
-                )
-            self.pending_commentary = self._decide_turn_commentary_unlocked(user_cls, ai_rec)
+                if drill_commentary and self.drill_target and self.drill_target.get("status") == "solved":
+                    self._moods[n] = TableMood(
+                        "赞叹", "smile", 3, "对方刚刚攻克了之前的错题，真心替他开心。",
+                        "surprised", "smile", "admire",
+                    )
+                else:
+                    self._moods[n] = turn_mood(
+                        self.catalog.get(self.character), self._moods.get(n - 2, TableMood()),
+                        user_cls, ai_rec, self.move_records[-4] if n >= 4 else None,
+                        self.move_records[-3] if n >= 3 else None, n // 2,
+                    )
+            self.pending_commentary = (
+                drill_commentary
+                if (drill_commentary and not self.is_finished())
+                else self._decide_turn_commentary_unlocked(user_cls, ai_rec)
+            )
             if self.is_finished():
                 self._archive_match_unlocked()
             self._save_snapshot_unlocked()
@@ -520,6 +538,7 @@ class ChessGameSession:
                 raise ValueError("还没有走棋，无法悔棋")
             self._revision += 1
             self.custom_result = None
+            self.drill_target = None
             self.last_review = None
             # Pop until it's user's turn again (usually 2 plies, or 1 ply if AI hadn't moved)
             popped = 0
@@ -530,6 +549,8 @@ class ChessGameSession:
                 if popped >= 2:
                     break
             self._rewind_moods()
+            if self.drill_target and not self.move_records:
+                self.drill_target = {**self.drill_target, "status": "active", "played_san": ""}
             self.latest_eval = self.engine.evaluate_position(self.board, time_limit=0.05, depth=10)
             self.pending_commentary = {
                 "type": "takeback",
@@ -548,6 +569,7 @@ class ChessGameSession:
             self._revision += 1
             self.pending_commentary = None
             self.custom_result = None
+            self.drill_target = None
             self.last_review = None
             while len(self.move_records) > target_keep:
                 self.board.pop()
@@ -560,6 +582,8 @@ class ChessGameSession:
                 self.board.pop()
                 self.move_records.pop()
             self._rewind_moods()
+            if self.drill_target and not self.move_records:
+                self.drill_target = {**self.drill_target, "status": "active", "played_san": ""}
             # Still the AI's turn only if the user plays Black and we rewound to the
             # very start; in that case let the AI open the game, as new_game() does.
             if not self.board.is_game_over() and self.board.turn != self.user_color:
@@ -587,6 +611,62 @@ class ChessGameSession:
                 }
                 self._archive_match_unlocked()
                 self._save_snapshot_unlocked()
+            return self.serialize_state()
+
+    def claim_timeout(self, side: str, clocks: dict[str, Any] | None = None) -> dict[str, Any]:
+        flagged = str(side or "").strip().lower()
+        if flagged not in ("white", "black"):
+            raise ValueError("无效的超时方")
+        with self._lock:
+            if self.time_control == "unlimited":
+                raise ValueError("不限时对局不会超时")
+            if self.is_finished():
+                return self.serialize_state()
+            self._accept_clocks_unlocked(clocks)
+            if self.clocks is None:
+                self.clocks = {"white": 0.0, "black": 0.0}
+            self.clocks[flagged] = 0.0
+
+            flagged_color = chess.WHITE if flagged == "white" else chess.BLACK
+            opp_color = not flagged_color
+            self._revision += 1
+            if self.board.has_insufficient_material(opp_color):
+                self.custom_result = {
+                    "over": True,
+                    "winner": "draw",
+                    "result": "1/2-1/2",
+                    "reason": "timeout_insufficient",
+                    "reason_zh": "超时（对方子力不足判和）",
+                }
+                self.pending_commentary = {
+                    "type": "timeout_draw",
+                    "event_key": "draw",
+                    "prompt": "一方棋钟走完超时，但另一方盘面子力不足以将死，按规则判为和棋！请用你的角色性格轻松点评这盘戏剧性的平局（1～2句话）。",
+                }
+            else:
+                winner_side = "white" if opp_color == chess.WHITE else "black"
+                user_flagged = flagged_color == self.user_color
+                self.custom_result = {
+                    "over": True,
+                    "winner": winner_side,
+                    "result": "1-0" if winner_side == "white" else "0-1",
+                    "reason": "timeout",
+                    "reason_zh": "超时判负" if user_flagged else "对手超时",
+                }
+                if user_flagged:
+                    self.pending_commentary = {
+                        "type": "timeout",
+                        "event_key": "ai_win",
+                        "prompt": "时间到啦！用户的棋钟归零超时判负。请用你的角色性格温柔安慰或俏皮调侃一句，并邀请他复盘或换个更宽裕的时间控制再下一局（1～2句话）。",
+                    }
+                else:
+                    self.pending_commentary = {
+                        "type": "timeout",
+                        "event_key": "user_win",
+                        "prompt": "糟糕，你的棋钟走完超时了，用户赢得了胜利！请用你的角色性格懊恼或害羞地承认自己思考太入迷忘了看钟（1～2句话）。",
+                    }
+            self._archive_match_unlocked()
+            self._save_snapshot_unlocked()
             return self.serialize_state()
 
     def offer_draw(self) -> dict[str, Any]:
@@ -669,6 +749,7 @@ class ChessGameSession:
             self.move_records = list(review["timeline"])
             self._moods.clear()
             self.custom_result = None
+            self.drill_target = None
             self.last_review = review
             # An imported game is a new game: the old conversation belonged to the
             # previous board and must not leak into this one. Keep it consistent with
@@ -803,8 +884,65 @@ class ChessGameSession:
             candidates = sorted(candidates[:8], key=lambda x: x["ply"])
         return accuracy, candidates
 
+    def _evaluate_drill_attempt_unlocked(
+        self,
+        user_cls: dict[str, Any],
+        ai_rec: dict[str, Any] | None,
+    ) -> dict[str, Any] | None:
+        target = self.drill_target
+        if not target:
+            return None
+        u_san = str(user_cls.get("san") or "")
+        u_uci = str(user_cls.get("uci") or "")
+        orig_san = str(target.get("original_san") or "")
+        best_san = str(target.get("best_move_san") or "")
+        best_uci = str(target.get("best_move_uci") or "")
+        cls_key = str(user_cls.get("classification") or "")
+        win_loss = float(user_cls.get("win_loss") or 0.0)
+
+        matched_best = bool((best_san and u_san == best_san) or (best_uci and u_uci == best_uci))
+        strong_alt = (
+            u_san != orig_san
+            and cls_key in ("brilliant", "great", "best", "excellent")
+            and win_loss <= 3.0
+        )
+        solved = matched_best or strong_alt
+        self.drill_target = {
+            **target,
+            "status": "solved" if solved else "missed",
+            "played_san": u_san,
+        }
+        if solved:
+            self.bridge.relationships.mark_mistake_solved(
+                str(target.get("match_key") or ""),
+                int(target.get("ply") or 0),
+                u_san,
+            )
+        if self.commentary_mode == "quiet":
+            return None
+        ai_note = f"你随后应对了 `{ai_rec['san']}`。" if ai_rec else ""
+        if solved:
+            return {
+                "type": "drill_solved",
+                "event_key": "drill_solved",
+                "prompt": (
+                    f"错题重练闯关成功！上次用户在这个局面走了失误 `{orig_san}`，"
+                    f"这次他找出了强手 `{u_san}`（引擎推荐 `{best_san}`）！{ai_note}"
+                    "请用你的角色性格开心地夸奖他攻克了这道错题，并鼓励他顺势把这盘残局下完（1～2句话）！"
+                ),
+            }
+        return {
+            "type": "drill_retry",
+            "event_key": "drill_retry",
+            "prompt": (
+                f"正在进行错题重练：上次用户在这里走了 `{orig_san}`，这次他尝试了 `{u_san}`（评级【{user_cls.get('label_zh', '不够精确')}】），"
+                f"还没有找到真正的最佳反击/防守（不要直接剧透最佳着法 `{best_san}`）。"
+                "请用你的性格温柔或傲娇地提醒他这一步仍有破绽，建议他可以点「悔棋一步」再试一次（1～2句话）！"
+            ),
+        }
+
     def _archive_match_unlocked(self) -> None:
-        if len(self.move_records) < 2:
+        if self.drill_target is not None or len(self.move_records) < 2:
             return
         persona = self.catalog.get(self.character)
         ucis = [m["uci"] for m in self.move_records]
@@ -853,6 +991,16 @@ class ChessGameSession:
                 start_fen=target["fen_before"],
                 generate_greeting=False,
             )
+            self.drill_target = {
+                "match_key": str(match["match_key"]),
+                "ply": int(target["ply"]),
+                "original_san": str(target["san"]),
+                "best_move_san": str(target["best_move_san"]),
+                "best_move_uci": str(target.get("best_move_uci") or ""),
+                "label_zh": str(target.get("label_zh") or "失误"),
+                "status": "active",
+                "played_san": "",
+            }
             self.pending_commentary = {
                 "type": "drill",
                 "event_key": "hint",
@@ -914,13 +1062,19 @@ class ChessGameSession:
                 "pv_san": self.latest_eval.get("pv_san") or [],
             },
             "custom_result": self.custom_result,
+            "drill_target": self.drill_target,
             "last_review": self.last_review,
             "clocks": self.clocks,
         }
         try:
             self.snapshot_path.parent.mkdir(parents=True, exist_ok=True)
             tmp = self.snapshot_path.with_suffix(".tmp")
-            tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+            # Flush before the atomic replace so a crash cannot leave a truncated
+            # resume snapshot. Same durable-write pattern as ConfigManager.save().
+            with tmp.open("w", encoding="utf-8") as fh:
+                json.dump(payload, fh, ensure_ascii=False)
+                fh.flush()
+                os.fsync(fh.fileno())
             tmp.replace(self.snapshot_path)
         except OSError:
             pass
@@ -975,6 +1129,7 @@ class ChessGameSession:
             else:
                 self.latest_eval = self.engine.evaluate_position(self.board, time_limit=0.04, depth=9)
             self.custom_result = data.get("custom_result") if isinstance(data.get("custom_result"), dict) else None
+            self.drill_target = data.get("drill_target") if isinstance(data.get("drill_target"), dict) else None
             self.last_review = data.get("last_review") if isinstance(data.get("last_review"), dict) else None
             self.clocks = None
             self._accept_clocks_unlocked(data.get("clocks"))
@@ -1139,6 +1294,7 @@ class ChessGameSession:
                     "pv_san": self.latest_eval.get("pv_san") or [],
                 },
                 "outcome": outcome,
+                "drill": self.drill_target,
                 "table_mood": self._table_mood(outcome).public(),
                 "has_pending_commentary": self.pending_commentary is not None,
                 "chat_history": self.chat_history,

@@ -482,6 +482,8 @@ class BandoriChessTestSuite(unittest.TestCase):
                 app1.close()
 
             self.assertTrue((tmp / "active_game.json").is_file())
+            self.assertFalse((tmp / "active_game.tmp").exists())
+            self.assertTrue(json.loads((tmp / "active_game.json").read_text("utf-8"))["version"])
             app2 = BandoriChessApp(PROJECT_ROOT, runtime=tmp, config_path=tmp / "config.json")
             try:
                 restored = app2.session.serialize_state()
@@ -520,3 +522,298 @@ class BandoriChessTestSuite(unittest.TestCase):
 
         loaded = self._post("/api/archive/load", {"match_key": mistake["match_key"]})["state"]
         self.assertGreaterEqual(len(loaded["moves"]), 2)
+
+    def test_19_static_asset_cache_refreshes_after_edit(self):
+        """Cached static bytes must follow mtime/size changes, not serve stale UI files."""
+        from bandori_chess.server import _STATIC_CACHE, _cached_static_file
+
+        with tempfile.TemporaryDirectory(dir=PROJECT_ROOT / ".runtime") as tmp:
+            target = Path(tmp) / "asset.js"
+            target.write_text("console.log('v1');", encoding="utf-8")
+            first, ctype, etag = _cached_static_file(target)
+            self.assertEqual(first, b"console.log('v1');")
+            self.assertTrue(ctype, "a .js asset should resolve to a mime type")
+            self.assertEqual(_cached_static_file(target)[0], first)
+
+            # A different-length edit changes the (mtime_ns, size) signature.
+            target.write_text("console.log('version two is longer');", encoding="utf-8")
+            second, _, new_etag = _cached_static_file(target)
+            self.assertEqual(second, target.read_bytes())
+            self.assertNotEqual(second, first)
+            self.assertNotEqual(new_etag, etag)
+            _STATIC_CACHE.pop(target.resolve(), None)
+
+    def test_20_config_save_is_atomic_and_merges_concurrent_edits(self):
+        """fsync-backed save leaves valid JSON, no temp file, and no lost updates."""
+        from bandori_chess.settings import ConfigManager
+
+        with tempfile.TemporaryDirectory(dir=PROJECT_ROOT / ".runtime") as tmp:
+            path = Path(tmp) / "config.json"
+            first = ConfigManager(path).load()
+            second = ConfigManager(path).load()
+            first.set("user_name", "alice")
+            first.save()
+            second.set("chess_voice_enabled", True)
+            second.save()
+
+            stored = json.loads(path.read_text("utf-8"))
+            self.assertEqual(stored["user_name"], "alice")
+            self.assertTrue(stored["chess_voice_enabled"])
+            self.assertFalse(path.with_suffix(".tmp").exists())
+            self.assertEqual(ConfigManager(path).load().get("user_name"), "alice")
+
+    def test_21_responses_declare_nosniff(self):
+        for path in ("/api/health", "/", "/app.js"):
+            with urllib.request.urlopen(self.base_url + path, timeout=10) as r:
+                self.assertEqual(r.headers.get("X-Content-Type-Options"), "nosniff", path)
+
+    def test_22_uri_cache_save_is_atomic(self):
+        from bandori_chess.tts import SiliconFlowVoiceCloner
+
+        with tempfile.TemporaryDirectory(dir=PROJECT_ROOT / ".runtime") as tmp:
+            root = Path(tmp)
+            cloner = SiliconFlowVoiceCloner(root, root / "config.json", root)
+            cloner._uri_cache = {"voice::soyo::abc": "uri-1"}
+            cloner._save_uri_cache()
+
+            self.assertFalse((root / "siliconflow_voices.tmp").exists())
+            self.assertEqual(cloner._load_uri_cache(), {"voice::soyo::abc": "uri-1"})
+
+    def test_23_oversized_json_body_is_rejected(self):
+        req = urllib.request.Request(
+            self.base_url + "/api/game/chat",
+            data=json.dumps({"text": "x" * (2 * 1024 * 1024)}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with self.assertRaises(urllib.error.HTTPError) as exc:
+            urllib.request.urlopen(req, timeout=15)
+        self.assertEqual(exc.exception.code, 413)
+
+    def test_24_sanitize_leaves_caller_body_untouched(self):
+        from bandori_chess.llm_api_compat import sanitize_chat_body_for_url
+
+        qwen = {
+            "model": "qwen-plus",
+            "messages": [{"role": "assistant", "content": "hi", "reasoning_content": "secret"}],
+            "enable_thinking": True,
+        }
+        clean = sanitize_chat_body_for_url(qwen, "https://example.com/v1/chat/completions")
+        self.assertNotIn("reasoning_content", clean["messages"][0])
+        self.assertEqual(qwen["messages"][0]["reasoning_content"], "secret")
+        self.assertIn("enable_thinking", qwen)
+
+        deepseek = {"model": "deepseek-chat", "enable_thinking": True, "messages": []}
+        clean_deep = sanitize_chat_body_for_url(deepseek, "https://api.deepseek.com/v1/chat/completions")
+        self.assertNotIn("enable_thinking", clean_deep)
+        self.assertIn("enable_thinking", deepseek)
+
+    def test_25_static_etag_returns_304(self):
+        import http.client
+
+        def request(headers=None):
+            conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+            try:
+                conn.request("GET", "/app.js", headers=headers or {})
+                resp = conn.getresponse()
+                status, etag, body = resp.status, resp.getheader("ETag"), resp.read()
+            finally:
+                conn.close()
+            return status, etag, body
+
+        status, etag, body = request()
+        self.assertEqual(status, 200)
+        self.assertTrue(etag)
+        self.assertTrue(body)
+        status, _, body = request({"If-None-Match": etag})
+        self.assertEqual(status, 304)
+        self.assertFalse(body)
+
+    def test_26_mp3_duration_cache_avoids_reparse(self):
+        from bandori_chess.server import _MP3_DURATION_CACHE, cached_mp3_duration
+
+        payload = b"fake-mp3-payload"
+        _MP3_DURATION_CACHE.clear()
+        with patch("bandori_chess.server.estimate_mp3_duration", return_value=1.25) as estimate:
+            self.assertEqual(cached_mp3_duration(payload), 1.25)
+            self.assertEqual(cached_mp3_duration(payload), 1.25)
+            self.assertEqual(estimate.call_count, 1)
+            self.assertEqual(cached_mp3_duration(b"other"), 1.25)
+            self.assertEqual(estimate.call_count, 2)
+        _MP3_DURATION_CACHE.clear()
+
+    def test_27_web_model_and_avatar_etag_avoid_re_extraction(self):
+        import http.client
+
+        def get_raw(path: str, headers=None):
+            conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+            try:
+                conn.request("GET", path, headers=headers or {})
+                resp = conn.getresponse()
+                return resp.status, resp.getheader("ETag"), resp.read()
+            finally:
+                conn.close()
+
+        # Synthetic model entry so clean CI clones without private/model_New.zip also verify 304 bypass.
+        fake_key = "__test_outfit__/sample.motion3.json"
+        self.app.web_models.members[fake_key] = b'{"Version":3}'
+        self.app.web_models.etags[fake_key] = '"deadbeef-d"'
+        self.addCleanup(self.app.web_models.members.pop, fake_key, None)
+        self.addCleanup(self.app.web_models.etags.pop, fake_key, None)
+
+        status, etag, body = get_raw("/web-models/" + fake_key)
+        self.assertEqual((status, etag, body), (200, '"deadbeef-d"', b'{"Version":3}'))
+        with patch.object(self.app.web_models, "read", side_effect=AssertionError("304 must skip ZIP read")):
+            status304, etag304, body304 = get_raw("/web-models/" + fake_key, {"If-None-Match": etag})
+        self.assertEqual((status304, etag304, body304), (304, '"deadbeef-d"', b""))
+
+        portrait = self.app.catalog.assets / "portraits" / f"{self.player}.png"
+        if portrait.is_file():
+            p_status, p_etag, p_body = get_raw(f"/api/avatar/{self.player}")
+            self.assertEqual(p_status, 200)
+            self.assertTrue(p_etag and p_body.startswith(b"\x89PNG"))
+            p_304, _, p_empty = get_raw(f"/api/avatar/{self.player}", {"If-None-Match": p_etag})
+            self.assertEqual((p_304, p_empty), (304, b""))
+
+    def test_28_tts_cache_pruning_cleans_both_bin_and_wav(self):
+        import os
+        import time
+        from bandori_chess.local_voice import LocalVoice
+        from bandori_chess.tts import prune_tts_cache_dir
+
+        with tempfile.TemporaryDirectory(dir=PROJECT_ROOT / ".runtime") as tmp:
+            cache = Path(tmp)
+            now = time.time()
+            expired_wav = cache / "old.wav"
+            expired_wav.write_bytes(b"RIFFold")
+            os.utime(expired_wav, (now - 86400 * 20, now - 86400 * 20))
+
+            for i in range(6):
+                ext = ".wav" if i % 2 == 0 else ".bin"
+                f = cache / f"item_{i}{ext}"
+                f.write_bytes(b"audio")
+                os.utime(f, (now - 10 + i, now - 10 + i))
+            keep_note = cache / "keep.tmp"
+            keep_note.write_bytes(b"in-flight")
+
+            prune_tts_cache_dir(cache, max_files=4, max_age_sec=86400 * 14)
+            remaining = sorted(p.name for p in cache.iterdir() if p.suffix in (".bin", ".wav"))
+            self.assertEqual(remaining, ["item_2.wav", "item_3.bin", "item_4.wav", "item_5.bin"])
+            self.assertTrue(keep_note.is_file())
+
+            lv = LocalVoice(cache)
+            lv.prune_cache(max_files=2, max_age_sec=86400 * 14)
+            remaining2 = sorted(p.name for p in cache.iterdir() if p.suffix in (".bin", ".wav"))
+            self.assertEqual(remaining2, ["item_4.wav", "item_5.bin"])
+
+    def test_29_mistake_drill_evaluates_attempt_persists_solved_and_skips_rearchive(self):
+        self._post("/api/game/new", {"character": self.player, "user_color": "white", "commentary_mode": "smart"})
+        self._post("/api/game/move", {"from": "f2", "to": "f3"})
+        self._post("/api/game/move", {"from": "g2", "to": "g4"})
+        if not self._get("/api/state")["state"]["outcome"]["over"]:
+            self._post("/api/game/review")
+            self._post("/api/game/resign")
+
+        archive0 = self._get("/api/archive")
+        match_count0 = len(archive0["matches"])
+        mistake = next(m for m in archive0["mistakes"] if m["san"] == "g4")
+        self.assertFalse(mistake["solved"])
+
+        # Start drill on ply 3 (before 2. g4??)
+        drilled = self._post("/api/archive/drill", {
+            "match_key": mistake["match_key"],
+            "ply": mistake["ply"],
+        })["state"]
+        self.assertEqual(drilled["drill"]["status"], "active")
+        self._post("/api/game/commentary")
+
+        # 1) Repeating the blunder marks the attempt as missed and leaves archive unsolved
+        missed = self._post("/api/game/move", {"from": "g2", "to": "g4"})["state"]
+        self.assertEqual(missed["drill"]["status"], "missed")
+        self.assertFalse(
+            next(m for m in self._get("/api/archive")["mistakes"]
+                 if m["match_key"] == mistake["match_key"] and m["ply"] == mistake["ply"])["solved"]
+        )
+
+        # 2) Takeback resets the drill back to active so the user can retry immediately
+        rewound = self._post("/api/archive/drill", {
+            "match_key": mistake["match_key"],
+            "ply": mistake["ply"],
+        })["state"]
+        self._post("/api/game/commentary")
+        best_uci = rewound["drill"]["best_move_uci"]
+        self.assertGreaterEqual(len(best_uci), 4)
+        solved_state = self._post("/api/game/move", {
+            "from": best_uci[:2],
+            "to": best_uci[2:4],
+            "promotion": best_uci[4:] if len(best_uci) > 4 else "",
+        })["state"]
+        self.assertEqual(solved_state["drill"]["status"], "solved")
+        praise = self._post("/api/game/commentary")["message"]
+        self.assertTrue(praise and praise["text"])
+
+        # Archive reflects solved=True, and finishing the drill snippet does not add a duplicate match
+        self._post("/api/game/resign")
+        archive1 = self._get("/api/archive")
+        self.assertEqual(len(archive1["matches"]), match_count0)
+        updated_mistake = next(
+            m for m in archive1["mistakes"]
+            if m["match_key"] == mistake["match_key"] and m["ply"] == mistake["ply"]
+        )
+        self.assertTrue(updated_mistake["solved"])
+
+        # Re-saving the original match (e.g. re-running review) preserves solved progress
+        orig_entry = self.app.bridge.relationships.get_match(mistake["match_key"])
+        for m in orig_entry["mistakes"]:
+            m.pop("solved", None)
+        self.app.bridge.relationships.save_match(orig_entry)
+        preserved = next(
+            m for m in self._get("/api/archive")["mistakes"]
+            if m["match_key"] == mistake["match_key"] and m["ply"] == mistake["ply"]
+        )
+        self.assertTrue(preserved["solved"])
+
+    def test_30_clock_timeout_and_incremental_chat_payload(self):
+        # 1) Unlimited games cannot flag on time
+        self._post("/api/game/new", {
+            "character": self.player,
+            "user_color": "white",
+            "time_control": "unlimited",
+            "commentary_mode": "quiet",
+        })
+        with self.assertRaises(urllib.error.HTTPError) as exc:
+            self._post("/api/game/timeout", {"side": "white"})
+        self.assertEqual(exc.exception.code, 400)
+
+        # 2) Rapid game: user flags -> opponent wins on time & commentary is queued
+        self._post("/api/game/new", {
+            "character": self.player,
+            "user_color": "white",
+            "time_control": "blitz_3_2",
+            "commentary_mode": "quiet",
+        })
+        self._post("/api/game/move", {"from": "e2", "to": "e4", "clocks": {"white": 12.0, "black": 175.0}})
+        chat_payload = self._post("/api/game/chat", {"text": "时间好紧！"})
+        self.assertEqual(len(chat_payload["recent_chat"]), 2)
+        self.assertEqual([m["role"] for m in chat_payload["recent_chat"]], ["user", "assistant"])
+
+        flagged = self._post("/api/game/timeout", {"side": "white", "clocks": {"white": 0.0, "black": 174.0}})["state"]
+        self.assertTrue(flagged["outcome"]["over"])
+        self.assertEqual(flagged["outcome"]["winner"], "black")
+        self.assertEqual(flagged["outcome"]["reason"], "timeout")
+        self.assertEqual(flagged["clocks"]["white"], 0.0)
+        self.assertTrue(flagged["has_pending_commentary"])
+
+        # 3) FIDE rule: flagging when opponent only has a bare King is a draw
+        self._post("/api/game/new", {
+            "character": self.player,
+            "user_color": "white",
+            "time_control": "bullet_1_0",
+            "commentary_mode": "quiet",
+            "start_fen": "8/8/4k3/8/8/4K3/4Q3/8 w - - 0 1",
+        })
+        draw_flag = self._post("/api/game/timeout", {"side": "white", "clocks": {"white": 0.0, "black": 35.0}})["state"]
+        self.assertTrue(draw_flag["outcome"]["over"])
+        self.assertEqual(draw_flag["outcome"]["winner"], "draw")
+        self.assertEqual(draw_flag["outcome"]["result"], "1/2-1/2")
+        self.assertEqual(draw_flag["outcome"]["reason"], "timeout_insufficient")

@@ -413,7 +413,7 @@ class Companion:
             # The model forgot the <ja> block (or we fell back to a canned line): translate once.
             speech_text = self._to_japanese(display_text, cfg)
 
-        aff_bonus = 1 if fallback_event_key in ("brilliant_user", "great_user", "user_win") else 0
+        aff_bonus = 1 if fallback_event_key in ("brilliant_user", "great_user", "user_win", "drill_solved") else 0
         return {
             "character": character,
             "display_name": persona.display_name,
@@ -560,7 +560,17 @@ class Companion:
                 if last_ai_move.get("san"):
                     extra = f"（顺便一提，我刚刚走了 {last_ai_move['san']}，轮到你出招咯～）"
         else:
-            if board_ctx.get("encourage") and event_key in ("mistake_user", "blunder_user", "inaccuracy_user"):
+            if event_key == "drill_solved":
+                u_san = last_user_move.get("san", "")
+                raw_line, action = self.catalog.pick_offline_line(character, "great_user")
+                clean_base = clean_display_reply(raw_line)
+                extra = f"这次成功避开了上次的陷阱，找出了漂亮的 {u_san}，错题攻克啦！"
+            elif event_key == "drill_retry":
+                u_san = last_user_move.get("san", "")
+                clean_base = f"唔，走 {u_san} 好像还是没能完全化解刚才的隐患呢。"
+                extra = "要不要点「悔棋一步」再仔细找找更好的突破口？"
+                action = "smile"
+            elif board_ctx.get("encourage") and event_key in ("mistake_user", "blunder_user", "inaccuracy_user"):
                 clean_base = "别急，我们慢一点。先看看我的棋子在威胁哪里吧。"
                 action = "smile"
                 if best_san and best_san != last_user_move.get("san"):
@@ -659,7 +669,7 @@ class Companion:
             body = dict(base_body)
             if attempt == 0 and no_think:
                 body.update(no_think)
-            sanitize_chat_body_for_url(body, target_url)
+            body = sanitize_chat_body_for_url(body, target_url)
             req = urllib.request.Request(
                 target_url,
                 data=json.dumps(body, ensure_ascii=False).encode("utf-8"),

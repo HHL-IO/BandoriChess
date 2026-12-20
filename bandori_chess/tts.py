@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import os
 from pathlib import Path
 import threading
 import time
@@ -19,6 +20,44 @@ SILICONFLOW_UPLOAD_VOICE_URL = "https://api.siliconflow.cn/v1/uploads/audio/voic
 DEFAULT_SF_MODEL = "FunAudioLLM/CosyVoice2-0.5B"
 _TTS_CACHE_MAX_FILES = 160
 _TTS_CACHE_MAX_AGE_SEC = 14 * 24 * 3600
+
+
+def prune_tts_cache_dir(
+    cache_dir: Path,
+    *,
+    max_files: int = _TTS_CACHE_MAX_FILES,
+    max_age_sec: int = _TTS_CACHE_MAX_AGE_SEC,
+) -> None:
+    """Drop cached cloud (.bin) and local (.wav) audio files older than max_age_sec, then trim to newest max_files."""
+    if not cache_dir or not cache_dir.is_dir():
+        return
+    try:
+        files = [
+            p for p in cache_dir.iterdir()
+            if p.suffix.lower() in (".bin", ".wav") and p.is_file()
+        ]
+    except OSError:
+        return
+    now = time.time()
+    keep: list[tuple[float, Path]] = []
+    for p in files:
+        try:
+            mtime = p.stat().st_mtime
+        except OSError:
+            continue
+        if now - mtime > max_age_sec:
+            try:
+                p.unlink(missing_ok=True)
+            except OSError:
+                pass
+            continue
+        keep.append((mtime, p))
+    keep.sort(reverse=True)
+    for _mtime, p in keep[max_files:]:
+        try:
+            p.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 class SiliconFlowVoiceCloner:
@@ -58,10 +97,14 @@ class SiliconFlowVoiceCloner:
     def _save_uri_cache(self) -> None:
         try:
             self.cache_path.parent.mkdir(parents=True, exist_ok=True)
-            self.cache_path.write_text(
-                json.dumps(self._uri_cache, ensure_ascii=False, indent=2),
-                encoding="utf-8",
-            )
+            # A half-written URI cache would silently lose every cloned voice.
+            # Write to a temp file, flush, then replace atomically.
+            tmp = self.cache_path.with_suffix(".tmp")
+            with tmp.open("w", encoding="utf-8") as fh:
+                json.dump(self._uri_cache, fh, ensure_ascii=False, indent=2)
+                fh.flush()
+                os.fsync(fh.fileno())
+            tmp.replace(self.cache_path)
         except Exception:
             pass
 
@@ -268,30 +311,7 @@ class SiliconFlowVoiceCloner:
 
     def prune_audio_cache(self) -> None:
         """Drop cache files older than the max age, then trim to the newest N."""
-        try:
-            files = [p for p in self.audio_cache_dir.glob("*.bin") if p.is_file()]
-        except OSError:
-            return
-        now = time.time()
-        keep: list[tuple[float, Path]] = []
-        for p in files:
-            try:
-                mtime = p.stat().st_mtime
-            except OSError:
-                continue
-            if now - mtime > _TTS_CACHE_MAX_AGE_SEC:
-                try:
-                    p.unlink(missing_ok=True)
-                except OSError:
-                    pass
-                continue
-            keep.append((mtime, p))
-        keep.sort(reverse=True)
-        for _mtime, p in keep[_TTS_CACHE_MAX_FILES:]:
-            try:
-                p.unlink(missing_ok=True)
-            except OSError:
-                pass
+        prune_tts_cache_dir(self.audio_cache_dir)
 
     def prewarm_voice(self, character: str = "") -> bool:
         """Upload the character's reference audio ahead of time so the first real line is fast."""

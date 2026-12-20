@@ -1,5 +1,6 @@
 """Only chess preferences are persisted, outside the web and source trees."""
 import json
+import os
 from pathlib import Path
 from threading import RLock
 
@@ -41,7 +42,12 @@ class ConfigManager:
             self._values.update(self._changes)
             self.path.parent.mkdir(parents=True, exist_ok=True)
             tmp = self.path.with_suffix(".tmp")
-            tmp.write_text(json.dumps(self._values, ensure_ascii=False, indent=2), encoding="utf-8")
+            # Flush to disk before the atomic replace so an abrupt shutdown cannot
+            # leave a truncated config behind. Replace still keeps readers atomic.
+            with tmp.open("w", encoding="utf-8") as fh:
+                json.dump(self._values, fh, ensure_ascii=False, indent=2)
+                fh.flush()
+                os.fsync(fh.fileno())
             tmp.replace(self.path)
             self._changes.clear()
 

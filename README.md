@@ -9,6 +9,7 @@
 [![Chess Engine](https://img.shields.io/badge/Engine-Stockfish%20UCI%20%2B%20Fallback-7cb556?style=flat-square)](#✨-核心特性)
 [![Zero Bloat](https://img.shields.io/badge/Backend-Zero%20Web%20Framework-f6b94b?style=flat-square)](#🎬-演出与并发架构)
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg?style=flat-square)](LICENSE)
+[![CI](https://github.com/HHL-IO/BandoriChess/actions/workflows/ci.yml/badge.svg)](https://github.com/HHL-IO/BandoriChess/actions/workflows/ci.yml)
 
 **在浏览器中与会观察棋盘、随局势变换神情、按音频实时对口型的 Live2D 棋手对弈**
 
@@ -46,7 +47,7 @@
 | **🎭 棋局情绪与余韵**<br>`table_mood.py` | 将军、妙手、连续失误与胜率逆转会实时改变对手神情；不同棋风（锐利迎战或稳健控盘）对同一局面反应各异。对话结束后保留柔和待机表情并跨回合自然衰减，**安静模式**与**悔棋回退**同样精确还原当时情绪。 |
 | **💃 双动作编排与象限视线**<br>`web_actor.js` | 单句台词支持前导与收尾双动作（如先思考再微笑 `[thinking][smile]`），开启语音时优先在句中低音量停顿处平滑切动作；走子、战术画箭、长考陪伴与台词讲解期间自动朝**棋盘对应象限/目标格**与**玩家**之间平滑切换注视焦点。 |
 | **🎙️ 25Hz 音频口型与双语音**<br>`tts.py` · `local_voice.py` | 浏览器基于播放器实时 `currentTime`（25 采样点/秒）驱动唇形开合，暂停、拖动、换人与重开即时闭口不串音。默认支持**云端语音克隆预热与缓存**，亦可选配本机 CUDA **Qwen3-TTS 0.6B** 离线合成（含 `code_predictor` CUDA Graph 加速、旧请求逐帧取消与本地磁盘复读缓存）。 |
-| **📊 确定性复盘与错题重练**<br>`review_engine.py` · `relationship.py` | 固定搜索深度、单线程与清哈希保证同一份 PGN 多次复盘评分 100% 可复现；涵盖 `!! 妙手` 到 `?? 漏着` 十类评级、开/中/残局分段准确度，自动归档完赛棋谱与错题本，支持点击任意步**请对手讲解**或**一键载入历史错题局面重练**（绝不误换执色）。 |
+| **📊 确定性复盘与错题重练**<br>`review_engine.py` · `relationship.py` | 固定搜索深度、单线程与清哈希保证同一份 PGN 多次复盘评分 100% 可复现；涵盖 `!! 妙手` 到 `?? 漏着` 十类评级、开/中/残局分段准确度，自动归档完赛棋谱与错题本，支持点击任意步**请对手讲解**、**错题闯关重练与已攻克进度追踪**（绝不误换执色）。 |
 | **👗 按需衣柜与本地热导入**<br>`web_models.py` | 自动索引本地模型包中带表情与动作的 `.moc3` 服装，按局流式读取选中服装而不全量解压；支持「每局随机换装」（刷新保留、再战重抽），也可在网页内直接临时导入本地单个模型文件夹。 |
 | **⚡ 零框架阻塞隔离架构**<br>`server.py` · `game_session.py` | Python 后端仅依赖 `chess` 与 `requests`，不依赖桌宠、Qt、Rust 或 Node。落子与大模型点评异步并行，演出绝不阻塞走棋；棋局版本号 `_revision` 与前端播放序号严格拦截过期回复篡改新局或关系存档。 |
 
@@ -99,17 +100,18 @@ BandoriChess/
 ├── play.py                     # 本地 Web 服务启动入口（默认 127.0.0.1:18484）
 ├── start.bat                   # Windows 一键启动/复用脚本
 ├── requirements.txt            # 纯净依赖清单（仅 chess 与 requests）
+├── .github/workflows/ci.yml    # GitHub Actions：JS 语法检查、离线回归测试与源码包校验
 ├── bandori_chess/
-│   ├── server.py               # 多线程 HTTP 服务、静态资源与流式模型接口
-│   ├── game_session.py         # 棋局生命周期、异步点评队列与版本隔离 (_revision)
+│   ├── server.py               # 多线程 HTTP 服务、静态资源、语音与错题归档接口
+│   ├── game_session.py         # 棋局生命周期、异步点评、版本隔离 (_revision)、自动续盘快照与错题提取
 │   ├── review_engine.py        # Stockfish UCI / 内置回退引擎与确定性复盘分析
 │   ├── table_mood.py           # 棋局短期情绪状态机与跨回合衰减
 │   ├── openings.py             # ECO 开局库识别与角色偏好开局引导
 │   ├── personas.py             # 棋手档案契约与无私有素材时的「小凛」默认回退
 │   ├── companion.py            # 棋局上下文提示词、双语标签解析与双动作提取
-│   ├── relationship.py         # 独立 SQLite 好感度、信任度与长期互动记录
+│   ├── relationship.py         # 独立 SQLite 好感度、信任度、互动记录与历史对局/错题归档
 │   ├── tts.py                  # 云端语音克隆预热、MP3 时长解析与磁盘缓存
-│   ├── local_voice.py          # 可选本地 Qwen3-TTS 0.6B 独立子进程推理桥
+│   ├── local_voice.py          # 可选本地 Qwen3-TTS 0.6B 子进程：CUDA Graph 加速、逐帧取消与 WAV 缓存
 │   ├── web_models.py           # 本地 .moc3 模型 ZIP 按需索引与衣柜映射
 │   ├── settings.py             # 并发安全的本机配置读写（隔离在 private/）
 │   └── static/                 # 前端棋盘、复盘图表、音频口型采样与 WebGL2 演员控制
@@ -117,7 +119,7 @@ BandoriChess/
 │   ├── build.mjs               # WebGL2 Cubism 运行库构建脚本
 │   └── public/                 # 编译产物 runtime.js、第三方声明与原创模型「小凛 (lin)」
 ├── tools/                      # 头像截图生成、自动化浏览器冒烟与白名单源码打包
-└── tests/                      # 18 项全链路离线回归测试
+└── tests/                      # 30 项全链路离线回归测试
 ```
 
 </details>
@@ -135,8 +137,8 @@ BandoriChess/
 | `private/characters/<角色>/` | 可选角色人设文档（`soul.md`、`profile.md`），供大模型生成贴合性格的棋评与闲聊。 |
 | `private/portraits/<角色>.png` | 可选选人界面缩略头像；可使用 [`tools/portraits.py`](tools/portraits.py) 调用本地浏览器自动渲染生成。 |
 | `private/audio_reference/` | 放置 `<角色>.mp3` 与同目录 `dialog.json`（角色 ID 到参考台本的映射），用于语音克隆参考。启用云端语音预热时会将参考音频与文本提交至你配置的语音服务。 |
-| `private/Qwen3-TTS-12Hz-0.6B-Base/` | **可选本地离线语音（实验特性）**：放置模型权重，并在 `.runtime/qwen-env` 配置含 CUDA 与 `qwen_tts` 的独立 Python 环境后，可在「声音设置」切换至本地合成（Windows 笔记本需接通电源）。 |
-| `private/config.json` & `.runtime/` | `private/config.json` 保存本机设置与 API 密钥；`.runtime/chess.db` 保存独立关系进度，其余运行缓存均可自动重建。 |
+| `private/Qwen3-TTS-12Hz-0.6B-Base/` | **可选本地离线语音（实验特性）**：放置模型权重，并在 `.runtime/qwen-env` 配置含 CUDA 与 `qwen_tts` 的独立 Python 环境后，可在「声音设置」切换至本地合成（Windows 笔记本需接通电源）。推理在独立子进程内运行：首次合成才加载模型，新请求/新对局会立即取消在途旧句，同句复读命中 `.runtime/tts_cache` 本地缓存，切回云端后子进程退出并释放显存。 |
+| `private/config.json` & `.runtime/` | `private/config.json` 保存本机设置与 API 密钥；`.runtime/chess.db` 保存关系进度与历史对局/错题；`.runtime/active_game.json` 保存当前对局以便重启续盘；其余运行缓存均可自动重建。 |
 
 ---
 
@@ -147,6 +149,8 @@ BandoriChess/
 ```powershell
 .\.venv\Scripts\python.exe -B -m unittest discover -s tests -v
 ```
+
+当前共 **30 项**离线回归测试，覆盖对局/复盘/语音抢占/续盘/错题闯关持久化/棋钟超时（含 FIDE 子力不足判和），以及模型与静态资源 ETag、配置与音色缓存原子写入、请求体上限、云端与本地语音缓存治理等。
 
 完整浏览器冒烟测试 `python -B tools/web_smoke.py` 需要本机 Chrome、Playwright、Stockfish 及本地棋手素材（默认使用离线台词与本地参考音频；传入 `--cloud` 会真实调用已配置的付费云端服务）。
 

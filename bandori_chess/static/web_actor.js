@@ -51,13 +51,13 @@ const studying = tag => ["thinking", "serious", "question"].includes(aliases[tag
 // A glance is independent of the motion track. Seek directly to either side of it.
 function lineLook(line, time, duration, at) {
   const study = studying(line.action);
-  if (line.lead && time < at) return studying(line.lead) ? line.look : null;
+  if (line.lead && time < at) return studying(line.lead) ? (line.leadLook || line.look) : null;
   if (duration < 4.8 || !Number.isFinite(duration)) return study ? line.look : null;
   if (line.lead && studying(line.lead) !== study) {
     return study && time < duration - .95 ? line.look : null;
   }
   if (at == null) return study && time < duration - .95 ? line.look : null;
-  if (study) return time < at ? line.look : null;
+  if (study) return time < at ? (line.leadLook || line.look) : (line.leadLook && line.leadLook !== line.look && time < duration - .95 ? line.look : null);
   return time >= at && time < at + Math.min(1.25, duration * .17) ? line.look : null;
 }
 
@@ -68,9 +68,23 @@ export function createActor(toast, outfits = {}) {
   const picker = $("setupCostume"), imports = new Map(), choices = new Map();
   let view, model, target, loadId = 0, cue, label, lip, eyes, selected;
   let mood = null, faceTicket = 0;
+  let resourceFiles = null;
   const variants = new Map();
   let heightRatio = 720 / 640;
   const logFailure = () => toast("此模型的部分动作无法播放", "warn");
+  // Built once per loaded model; the original .find() stays as a fallback so
+  // unusual runtimes keep working exactly as before.
+  function indexResources(runtime) {
+    const expressions = new Map();
+    for (const e of runtime.settings?.expressions || []) {
+      if (e.name && e.file) expressions.set(e.name, e.file);
+    }
+    const motions = new Map();
+    for (const g of runtime.settings?.motions || []) {
+      if (g.group && g.entries?.[0]?.file) motions.set(g.group, g.entries[0].file);
+    }
+    return {expressions, motions};
+  }
   function menu(character) {
     selected = character;
     for (const id of imports.get(character)?.keys() || []) picker.add(new Option(`本地 · ${id.slice(6)}`, id));
@@ -111,7 +125,8 @@ export function createActor(toast, outfits = {}) {
     if (!actor) return;
     const expression = mood?.rest && actor.expressions.find(n => normalize(n) === mood.rest);
     const runtime = actor.runtime;
-    const file = expression && runtime.settings.expressions.find(e => e.name === expression)?.file;
+    const file = expression && (resourceFiles?.expressions.get(expression) ??
+      runtime.settings.expressions.find(e => e.name === expression)?.file);
     if (!file) {
       actor.clearExpression({fadeOut:.35});
       return;
@@ -200,8 +215,10 @@ export function createActor(toast, outfits = {}) {
     const {expression, motion} = gesture(active);
     // Load before starting: an older, slower ZIP read must not take over a new cue.
     const runtime = actor.runtime;
-    const file = runtime.settings.motions.find(g => g.group === motion)?.entries[0]?.file;
-    const face = runtime.settings.expressions.find(e => e.name === expression)?.file;
+    const file = resourceFiles?.motions.get(motion) ??
+      runtime.settings.motions.find(g => g.group === motion)?.entries[0]?.file;
+    const face = resourceFiles?.expressions.get(expression) ??
+      runtime.settings.expressions.find(e => e.name === expression)?.file;
     const [body, mask] = await Promise.allSettled([
       file && runtime.loadMotion(file), face && runtime.loadExpression(face),
     ]);
@@ -297,6 +314,7 @@ export function createActor(toast, outfits = {}) {
     stage.dataset.state = "loading";
     status.textContent = "正在准备立绘…";
     model = null;
+    resourceFiles = null;
     try {
       if (!view) {
         view = new MochiView(canvas, {autoStart:false, look:"off", fit:1});
@@ -305,6 +323,7 @@ export function createActor(toast, outfits = {}) {
       const next = await view.load(input);
       if (ticket !== loadId) return;
       model = next;
+      resourceFiles = indexResources(model.runtime);
       variants.clear();
       canvas.style.transformOrigin = "50% 12%";
       canvas.style.transform = item ? "scale(1.85)" : "";

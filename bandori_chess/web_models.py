@@ -4,6 +4,7 @@ import re
 from pathlib import PurePosixPath
 from threading import Lock
 from zipfile import ZipFile
+import zlib
 
 
 _LABELS = {
@@ -32,12 +33,14 @@ class WebModels:
         self.path = root / "model_New.zip"
         self.outfits = {}
         self.members = {}
+        self.etags = {}
         self._lock = Lock()
         self._archive = None
         if not self.path.is_file():
             return
         with ZipFile(self.path) as archive:
-            names = set(archive.namelist())
+            infos = {info.filename: info for info in archive.infolist()}
+            names = set(infos)
             for name in sorted(names):
                 match = re.fullmatch(r"model/(\w+)/(adv_live2d_\w+)/[\w.-]+\.model3\.json", name)
                 if not match:
@@ -69,11 +72,21 @@ class WebModels:
                     "id": key, "name": _label(slug), "motions": len(groups) - bool(idle),
                     "expressions": len(expressions),
                 })
-                self.members[key + "/actor.model3.json"] = json.dumps(manifest).encode()
+                manifest_bytes = json.dumps(manifest).encode()
+                manifest_key = key + "/actor.model3.json"
+                self.members[manifest_key] = manifest_bytes
+                self.etags[manifest_key] = f'"{zlib.crc32(manifest_bytes):08x}-{len(manifest_bytes):x}"'
                 for f in files:
-                    self.members[key + "/" + f] = folder + f
+                    member_key = key + "/" + f
+                    zip_member = folder + f
+                    self.members[member_key] = zip_member
+                    zi = infos[zip_member]
+                    self.etags[member_key] = f'"{zi.CRC:08x}-{zi.file_size:x}"'
         for outfits in self.outfits.values():
             outfits.sort(key=lambda item: not item["id"].endswith("_casual_spring_01"))
+
+    def etag(self, path):
+        return self.etags.get(path)
 
     def read(self, path):
         member = self.members.get(path)

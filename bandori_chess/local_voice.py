@@ -7,6 +7,7 @@ from pathlib import Path
 import subprocess
 import sys
 import threading
+import time
 
 ROOT = Path(__file__).resolve().parents[1]
 MODEL = ROOT / 'private/Qwen3-TTS-12Hz-0.6B-Base'
@@ -39,6 +40,35 @@ class LocalVoice:
         self.lock = threading.Lock()
         self.io_lock = threading.Lock()
         self.seq = 0
+        self._writes_since_prune = 0
+
+    def prune_cache(self, *, max_files: int = 160, max_age_sec: int = 14 * 24 * 3600) -> None:
+        if not self.cache_dir or not self.cache_dir.is_dir():
+            return
+        try:
+            files = [p for p in self.cache_dir.iterdir() if p.suffix.lower() in ('.bin', '.wav') and p.is_file()]
+        except OSError:
+            return
+        now = time.time()
+        keep = []
+        for p in files:
+            try:
+                mtime = p.stat().st_mtime
+            except OSError:
+                continue
+            if now - mtime > max_age_sec:
+                try:
+                    p.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                continue
+            keep.append((mtime, p))
+        keep.sort(reverse=True)
+        for _mtime, p in keep[max_files:]:
+            try:
+                p.unlink(missing_ok=True)
+            except OSError:
+                pass
 
     def close(self):
         with self.io_lock:
@@ -137,6 +167,9 @@ class LocalVoice:
                         tmp = cache_file.with_suffix('.tmp')
                         tmp.write_bytes(audio)
                         tmp.replace(cache_file)
+                        self._writes_since_prune += 1
+                        if self._writes_since_prune == 1 or self._writes_since_prune % 16 == 0:
+                            self.prune_cache()
                     except OSError:
                         pass
                 if timing is not None:

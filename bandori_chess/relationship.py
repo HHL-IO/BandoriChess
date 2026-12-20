@@ -1,5 +1,6 @@
 """Relationship scoring adapted from BANDORI-PET-REV; dedicated chess records."""
 from contextlib import closing
+from datetime import datetime
 import json
 import sqlite3
 
@@ -192,8 +193,31 @@ class Relationships:
         return self.snapshot(player, character)
 
     def save_match(self, entry: dict) -> None:
-        mistakes_raw = json.dumps(entry.get("mistakes") or [], ensure_ascii=False)
+        incoming_mistakes = list(entry.get("mistakes") or [])
+        match_key = str(entry["match_key"])
         with closing(sqlite3.connect(self.path)) as db, db:
+            prev_row = db.execute(
+                "SELECT mistakes_json FROM match_history WHERE match_key=?", (match_key,)
+            ).fetchone()
+            if prev_row and prev_row[0]:
+                try:
+                    prev_list = json.loads(prev_row[0])
+                except ValueError:
+                    prev_list = []
+                solved_by_ply = {
+                    int(m["ply"]): m
+                    for m in prev_list
+                    if isinstance(m, dict) and m.get("solved") and "ply" in m
+                }
+                for m in incoming_mistakes:
+                    old = solved_by_ply.get(int(m.get("ply", -1)))
+                    if old and not m.get("solved"):
+                        m["solved"] = True
+                        if old.get("solved_at"):
+                            m["solved_at"] = old["solved_at"]
+                        if old.get("solved_san"):
+                            m["solved_san"] = old["solved_san"]
+            mistakes_raw = json.dumps(incoming_mistakes, ensure_ascii=False)
             db.execute(
                 """INSERT OR REPLACE INTO match_history (
                     match_key, played_at, character, display_name, user_color, elo,
@@ -201,7 +225,7 @@ class Relationships:
                     start_fen, pgn, mistakes_json
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
-                    str(entry["match_key"]),
+                    match_key,
                     str(entry.get("played_at") or ""),
                     str(entry.get("character") or ""),
                     str(entry.get("display_name") or ""),
@@ -223,6 +247,33 @@ class Relationships:
                     SELECT match_key FROM match_history ORDER BY rowid DESC LIMIT 80
                 )"""
             )
+
+    def mark_mistake_solved(self, match_key: str, ply: int, solved_san: str = "") -> bool:
+        with closing(sqlite3.connect(self.path)) as db, db:
+            row = db.execute(
+                "SELECT mistakes_json FROM match_history WHERE match_key=?", (str(match_key),)
+            ).fetchone()
+            if not row:
+                return False
+            try:
+                mistakes = json.loads(row[0] or "[]")
+            except ValueError:
+                return False
+            updated = False
+            for m in mistakes:
+                if isinstance(m, dict) and int(m.get("ply", -1)) == int(ply):
+                    m["solved"] = True
+                    m["solved_at"] = datetime.now().strftime("%Y-%m-%d %H:%M")
+                    if solved_san:
+                        m["solved_san"] = str(solved_san)
+                    updated = True
+                    break
+            if updated:
+                db.execute(
+                    "UPDATE match_history SET mistakes_json=? WHERE match_key=?",
+                    (json.dumps(mistakes, ensure_ascii=False), str(match_key)),
+                )
+            return updated
 
     def get_match(self, match_key: str) -> dict | None:
         with closing(sqlite3.connect(self.path)) as db:
@@ -256,11 +307,13 @@ class Relationships:
             except ValueError:
                 m_list = []
             d["mistake_count"] = len(m_list)
+            d["solved_count"] = sum(1 for x in m_list if isinstance(x, dict) and x.get("solved"))
             matches.append(d)
             for m in m_list:
                 if len(mistakes) < 40:
                     mistakes.append({
                         **m,
+                        "solved": bool(m.get("solved")),
                         "match_key": d["match_key"],
                         "character": d["character"],
                         "display_name": d["display_name"],

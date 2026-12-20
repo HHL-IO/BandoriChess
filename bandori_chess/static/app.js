@@ -139,6 +139,8 @@
     gameSeq: 0, // bumped on every new game so stale async chains can bail out
     clocks: { white: 600, black: 600, inc: 0, unlimited: false },
     clockTimer: null,
+    timeoutInFlight: false,
+    lowTimeWarned: false,
     idleThinkSec: 0,
     // board DOM caches
     squares: new Map(), // view index (row * 8 + col) -> element
@@ -150,6 +152,7 @@
     hoverSq: null,
     badgeKey: "",
     activeTab: "play",
+    archiveOnlyUnsolved: false,
     sidebarCollapsed: false,
     subtitleKey: "",
     subtitleExpanded: false,
@@ -653,10 +656,37 @@
     return [-1 + x / 1050, .85 - y / 470, zone];
   }
 
-  function focusSquareFor(msg) {
+  function extractFocusSquares(msg) {
     const text = String(msg?.text || "");
-    const found = [...text.matchAll(/\b(?:[KQRBN]?x?)?([a-h][1-8])[+#]?\b/g)];
-    if (found.length) return found[found.length - 1][1];
+    const squares = [];
+    const pushSq = (sq) => {
+      if (SQ_RE.test(sq || "") && !squares.includes(sq)) squares.push(sq);
+    };
+    const tokenRe = /(?:^|[^A-Za-z0-9])(?:O-O-O|0-0-0|O-O|0-0|(?:[KQRBN]?[a-h]?[1-8]?x?)?([a-h][1-8])[+#]?)(?![A-Za-z0-9])/g;
+    const castleRank = (() => {
+      const recent = [...moves()].reverse().find((m) => /^(?:O-O|O-O-O)/.test(m.san || ""));
+      if (recent) return recent.mover === "black" ? "8" : "1";
+      return App.state?.user_color === "black" ? "8" : "1";
+    })();
+    for (const m of text.matchAll(tokenRe)) {
+      if (m[1]) {
+        pushSq(m[1]);
+      } else if (/O-O-O|0-0-0/.test(m[0])) {
+        pushSq(`c${castleRank}`);
+      } else if (/O-O|0-0/.test(m[0])) {
+        pushSq(`g${castleRank}`);
+      }
+    }
+    if (!squares.length) {
+      if (/长易位|后翼易位/.test(text)) pushSq(`c${castleRank}`);
+      else if (/短易位|王翼易位|王车易位/.test(text)) pushSq(`g${castleRank}`);
+    }
+    return squares;
+  }
+
+  function focusSquareFor(msg) {
+    const found = extractFocusSquares(msg);
+    if (found.length) return found[found.length - 1];
     return App.userArrows?.at(-1)?.to || App.hintArrow?.to || App.state?.check_square || App.hl?.to;
   }
 
@@ -1134,9 +1164,16 @@
       }
 
       trace.mark("landed");
+      const wasActiveDrill = App.state?.drill?.status === "active";
       App.clocks[App.state.user_color] += App.clocks.inc || 0;
       App.clockTurn = null;
       applyState(st, { snapToEnd: true, mergeChat: true });
+      if (wasActiveDrill && st.drill?.status === "solved") {
+        toast(`🎯 错题攻克！漂亮地走出了 ${st.drill.played_san}`, "success", 3800);
+        if (App.activeTab === "archive") refreshArchivePanel();
+      } else if (wasActiveDrill && st.drill?.status === "missed") {
+        toast("💡 这一步仍有破绽，可点「悔棋一步」再试一次", "warn", 3800);
+      }
       if (st.outcome?.over) {
         SoundFX.play("end");
         if (App.activeTab === "archive") refreshArchivePanel();
@@ -1227,6 +1264,8 @@
         if (typeof state.clocks.white === "number") App.clocks.white = state.clocks.white;
         if (typeof state.clocks.black === "number") App.clocks.black = state.clocks.black;
       }
+      App.timeoutInFlight = false;
+      App.lowTimeWarned = !App.clocks.unlimited && App.clocks[state.user_color] <= 20;
     }
     App.idleThinkSec = 0;
     if (typeof opts.viewPly === "number") App.viewPly = opts.viewPly;
@@ -1666,11 +1705,15 @@
 
   function linePerformance(msg, trace = startTiming("replay")) {
     const length = [...String(msg.text || "")].length;
+    const squares = extractFocusSquares(msg);
+    const mainLook = boardGaze(squares.length ? squares[squares.length - 1] : focusSquareFor(msg));
+    const leadLook = squares.length >= 2 ? boardGaze(squares[0]) : mainLook;
     return {
       trace,
       lead: msg.lead_action || "",
       action: msg.action || "smile",
-      look: boardGaze(focusSquareFor(msg)),
+      leadLook,
+      look: mainLook,
       duration: Math.max(2.5, Math.min(8, length * galPerCharMs(msg.text) / 1000 + 1.2)),
     };
   }
@@ -1923,6 +1966,30 @@
     botEl.classList.toggle("low-clock", !App.clocks.unlimited && App.clocks[botColor] <= 30);
   }
 
+  async function handleClockTimeout(side) {
+    if (App.timeoutInFlight || !App.state || App.state.outcome?.over || App.clocks.unlimited) return;
+    App.timeoutInFlight = true;
+    const seq = App.gameSeq;
+    try {
+      interruptTurn();
+      closePromotionModal();
+      clearSelection();
+      const res = await apiPost("/api/game/timeout", {
+        side,
+        clocks: { white: App.clocks.white, black: App.clocks.black },
+      });
+      if (seq !== App.gameSeq) return;
+      SoundFX.play("end");
+      applyState(res.state, { snapToEnd: true, mergeChat: true });
+      if (App.activeTab === "archive") refreshArchivePanel();
+      if (res.state.has_pending_commentary) triggerAsyncCommentary();
+    } catch (_) {
+      /* ignore transient race if game just ended */
+    } finally {
+      App.timeoutInFlight = false;
+    }
+  }
+
   function startClockLoop() {
     if (App.clockTimer) clearInterval(App.clockTimer);
     App.clockTimer = setInterval(() => {
@@ -1931,6 +1998,17 @@
         const t = App.clockTurn || App.state.turn;
         App.clocks[t] = Math.max(0, App.clocks[t] - 1);
         updateClockDisplay();
+        if (t === App.state.user_color && App.clocks[t] > 0 && App.clocks[t] <= 20 && !App.lowTimeWarned) {
+          App.lowTimeWarned = true;
+          toast("⏱️ 剩余不到 20 秒，注意时间哦！", "warn", 2400);
+          if (!App.busy && !App.currentAudio && !App.voiceRequest) {
+            App.webActor?.react("surprised", { board: true, delay: 1400 });
+          }
+        }
+        if (App.clocks[t] <= 0 && !App.busy && !App.timeoutInFlight) {
+          handleClockTimeout(t);
+          return;
+        }
       }
       if (canAct() && moves().length > 0 && !App.busy && !App.currentAudio && !App.voiceRequest) {
         App.idleThinkSec = (App.idleThinkSec || 0) + 1;
@@ -1988,35 +2066,56 @@
   async function refreshArchivePanel() {
     const mBox = $("archiveMistakesList");
     const gBox = $("archiveMatchesList");
+    const statEl = $("archiveSolvedStat");
+    const filterBtn = $("btnToggleUnsolvedOnly");
     if (!mBox || !gBox) return;
     try {
       const { mistakes = [], matches = [] } = await apiGet("/api/archive");
+      const solvedTotal = mistakes.filter((x) => x.solved).length;
+      if (statEl) {
+        statEl.textContent = mistakes.length ? `（已攻克 ${solvedTotal}/${mistakes.length}）` : "";
+      }
+      if (filterBtn) {
+        filterBtn.classList.toggle("active", App.archiveOnlyUnsolved);
+        filterBtn.textContent = App.archiveOnlyUnsolved ? "显示全部" : "只看待攻克";
+      }
+      const visibleMistakes = App.archiveOnlyUnsolved
+        ? mistakes.filter((x) => !x.solved)
+        : mistakes;
+
       mBox.innerHTML = "";
       if (!mistakes.length) {
         const empty = document.createElement("div");
         empty.className = "archive-empty";
         empty.textContent = "还没有收录错题。完成对局或点击「赛后深度复盘」后，你的失误与漏着会自动收入这里供随时重练。";
         mBox.appendChild(empty);
+      } else if (!visibleMistakes.length) {
+        const empty = document.createElement("div");
+        empty.className = "archive-empty";
+        empty.textContent = "🎉 当前收录的错题已全部攻克！点击右上角「显示全部」可随时温习。";
+        mBox.appendChild(empty);
       } else {
-        for (const item of mistakes) {
+        for (const item of visibleMistakes) {
           const row = document.createElement("div");
-          row.className = "km-row";
+          row.className = `km-row${item.solved ? " is-solved" : ""}`;
           const left = document.createElement("div");
           left.className = "km-left";
           const pill = document.createElement("span");
           pill.className = "cls-pill";
           pill.style.background = item.color || "#e58f2a";
           pill.textContent = `${item.badge} ${item.label_zh}`;
+          const solvedBadge = item.solved ? `<span class="solved-tag">✓ 已攻克</span>` : "";
+          const revealBest = item.solved ? ` → 正解 ${escapeHtml(item.best_move_san)}` : "";
           const info = document.createElement("div");
-          info.innerHTML = `<div><b>第 ${item.ply} 手 ${escapeHtml(item.san)}</b> → 最佳 ${escapeHtml(item.best_move_san)}</div>` +
+          info.innerHTML = `<div><b>第 ${item.ply} 手 ${escapeHtml(item.san)}</b>${revealBest}${solvedBadge}</div>` +
             `<div class="archive-meta">vs ${escapeHtml(item.display_name)} · ${escapeHtml(item.opening_name || "")}</div>`;
           left.append(pill, info);
 
           const btns = document.createElement("div");
           btns.className = "km-btns";
           const bDrill = document.createElement("button");
-          bDrill.className = "tiny-btn warn";
-          bDrill.textContent = "🎯 重练";
+          bDrill.className = item.solved ? "tiny-btn" : "tiny-btn warn";
+          bDrill.textContent = item.solved ? "🔄 温习" : "🎯 重练";
           bDrill.onclick = () => startMistakeDrill(item.match_key, item.ply, bDrill);
           btns.appendChild(bDrill);
           row.append(left, btns);
@@ -2596,11 +2695,17 @@
     const btn = $("btnSendChat");
     btn.disabled = true;
     try {
-      await apiPost("/api/game/chat", { text });
-      if (seq !== App.gameSeq) return;
-      const st = await apiGet("/api/state");
-      if (seq !== App.gameSeq) return;
-      applyState(st.state, { mergeChat: true });
+      const res = await apiPost("/api/game/chat", { text });
+      if (seq !== App.gameSeq || !App.state) return;
+      const delta = Array.isArray(res.recent_chat) && res.recent_chat.length
+        ? res.recent_chat
+        : (res.message ? [res.message] : []);
+      if (delta.length) {
+        App.state.chat_history = mergeChatHistory(App.state.chat_history, delta);
+      }
+      if (res.relationship) App.state.relationship = res.relationship;
+      renderPlayerBars();
+      renderCompanionStage();
     } catch (err) {
       if (seq === App.gameSeq) toast(err.message, "error");
     } finally {
@@ -2618,6 +2723,13 @@
       });
     });
     $("btnCollapseSidebar").onclick = toggleSidebar;
+    const btnUnsolved = $("btnToggleUnsolvedOnly");
+    if (btnUnsolved) {
+      btnUnsolved.onclick = () => {
+        App.archiveOnlyUnsolved = !App.archiveOnlyUnsolved;
+        refreshArchivePanel();
+      };
+    }
     $("btnSubtitlePrev").onclick = () => moveSubtitle(-1);
     $("btnSubtitleNext").onclick = () => moveSubtitle(1);
     $("btnReplaySubtitle").onclick = replayCurrentSubtitle;
@@ -2959,5 +3071,14 @@
   }
 
   window.addEventListener("DOMContentLoaded", init);
-  window.__bandoriChess = { App, renderPosition, setViewPly, GAL, galPresentLine, galTypewrite };
+  window.__bandoriChess = {
+    App,
+    renderPosition,
+    setViewPly,
+    GAL,
+    galPresentLine,
+    galTypewrite,
+    extractFocusSquares,
+    linePerformance,
+  };
 })();

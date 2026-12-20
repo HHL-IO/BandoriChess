@@ -49,8 +49,16 @@ def run(cloud):
         page.wait_for_selector('#webStage[data-state="ready"]')
         assert page.locator("#webActor").evaluate("e => !!e.getContext('webgl2') && e.height>0")
         page.evaluate("""cloud => {
-          const {App} = window.__bandoriChess;
+          const {App, extractFocusSquares, linePerformance} = window.__bandoriChess;
           Object.assign(App.voice, {enabled:true, available:true, language:cloud?'Japanese':'Chinese'});
+          if (!cloud) {
+            const sqs = extractFocusSquares({text: '先看 O-O 稳住王翼，再注意 exd5 与 Nbd2 的衔接！'});
+            if (sqs.join(',') !== 'g1,d5,d2') throw new Error('unexpected focus squares: ' + sqs.join(','));
+            const perf = linePerformance({text: '从 a8 盯到 h1！', lead_action: 'thinking', action: 'serious'});
+            if (perf.leadLook === perf.look || perf.leadLook[2] === perf.look[2]) {
+              throw new Error('dual-square gaze failed to split leadLook and look');
+            }
+          }
           window.cues=[];
           const stage=document.getElementById('webStage');
           new MutationObserver(()=>window.cues.push(stage.dataset.action))

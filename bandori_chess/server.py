@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import base64
+from collections import OrderedDict
+import hashlib
 import io
 import wave
 from bandori_chess.local_voice import LocalVoice, Superseded, on_battery
@@ -24,6 +26,37 @@ from bandori_chess.web_models import WebModels
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 WEB_STAGE_DIR = STATIC_DIR.parents[1] / "web_stage" / "public"
+
+# A single API call (PGN import, chat, settings) never needs more than a couple
+# of MB. Cap the declared body so a bogus Content-Length cannot exhaust memory.
+_MAX_JSON_BODY = 2 * 1024 * 1024
+
+
+class _BodyTooLarge(Exception):
+    """Raised when a POST declares a JSON body we refuse to buffer."""
+
+
+# The frontend serves a small, fixed set of assets (app.js, web_actor.js,
+# runtime.js, styles.css, images...). Cache their bytes with a cheap
+# (mtime_ns, size) signature so repeated navigations avoid disk reads while a
+# live edit to any asset still shows up on the very next request.
+_STATIC_CACHE: dict[Path, tuple[int, int, bytes, str | None, str]] = {}
+
+
+def _cached_static_file(path: Path) -> tuple[bytes, str | None, str]:
+    """Return (bytes, mime, etag) for a static file, invalidated on edits."""
+    key = path.resolve()
+    stat = key.stat()
+    signature = (stat.st_mtime_ns, stat.st_size)
+    etag = f'"{signature[0]:x}-{signature[1]:x}"'
+    cached = _STATIC_CACHE.get(key)
+    if cached is not None and cached[:2] == signature:
+        return cached[2], cached[3], cached[4]
+    data = key.read_bytes()
+    ctype, _ = mimetypes.guess_type(str(key))
+    _STATIC_CACHE[key] = (signature[0], signature[1], data, ctype, etag)
+    return data, ctype, etag
+
 
 # MPEG audio bitrate table (kbps), keyed by (version, layer) then bitrate index.
 # Correct MPEG-1 Layer III is index 12 -> 256 kbps; MPEG-2/2.5 Layer III tops out at
@@ -114,6 +147,28 @@ def estimate_mp3_duration(data: bytes) -> float:
         return 0.0
 
 
+# Cached cloud TTS audio is replayed byte-for-byte. Key by a short digest so a
+# cache hit does not re-parse the same MP3 headers, without retaining the audio
+# payload itself.
+_MP3_DURATION_CACHE: OrderedDict[bytes, float] = OrderedDict()
+_MP3_DURATION_CACHE_MAX = 64
+
+
+def cached_mp3_duration(data: bytes) -> float:
+    if not data:
+        return 0.0
+    key = hashlib.blake2b(data, digest_size=16).digest()
+    hit = _MP3_DURATION_CACHE.get(key)
+    if hit is not None:
+        _MP3_DURATION_CACHE.move_to_end(key)
+        return hit
+    duration = estimate_mp3_duration(data)
+    _MP3_DURATION_CACHE[key] = duration
+    if len(_MP3_DURATION_CACHE) > _MP3_DURATION_CACHE_MAX:
+        _MP3_DURATION_CACHE.popitem(last=False)
+    return duration
+
+
 class BandoriChessApp:
     def __init__(self, project_root: Path, *, runtime: Path | None = None, config_path: Path | None = None):
         assets = project_root / "private"
@@ -159,16 +214,30 @@ def create_http_server(
             raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
             self.send_response(status)
             self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("Content-Length", str(len(raw)))
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
             self.wfile.write(raw)
 
-        def _send_bytes(self, data: bytes, content_type: str, cache: bool = False) -> None:
+        def _send_not_modified(self, etag: str, cache: bool = False) -> None:
+            self.send_response(HTTPStatus.NOT_MODIFIED)
+            self.send_header("ETag", etag)
+            self.send_header("Cache-Control", "public, max-age=3600" if cache else "no-cache")
+            self.end_headers()
+
+        def _send_bytes(self, data: bytes, content_type: str, cache: bool = False,
+                        etag: str | None = None) -> None:
+            if etag and self.headers.get("If-None-Match") == etag:
+                self._send_not_modified(etag, cache=cache)
+                return
             self.send_response(HTTPStatus.OK)
             self.send_header("Content-Type", content_type)
+            self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("Content-Length", str(len(data)))
             self.send_header("Cache-Control", "public, max-age=3600" if cache else "no-cache")
+            if etag:
+                self.send_header("ETag", etag)
             self.end_headers()
             self.wfile.write(data)
 
@@ -176,6 +245,16 @@ def create_http_server(
             length = int(self.headers.get("Content-Length", "0") or "0")
             if length <= 0:
                 return {}
+            if length > _MAX_JSON_BODY:
+                # Drain a bounded amount so the peer finishes writing and can
+                # actually receive the 413 instead of a connection reset.
+                remaining = _MAX_JSON_BODY
+                while remaining > 0:
+                    chunk = self.rfile.read(min(65536, remaining))
+                    if not chunk:
+                        break
+                    remaining -= len(chunk)
+                raise _BodyTooLarge()
             raw = self.rfile.read(length).decode("utf-8", errors="replace")
             data = json.loads(raw) if raw.strip() else {}
             return data if isinstance(data, dict) else {}
@@ -202,12 +281,17 @@ def create_http_server(
                     return
 
                 if path.startswith("/web-models/"):
-                    data = app.web_models.read(path.removeprefix("/web-models/"))
+                    member_key = path.removeprefix("/web-models/")
+                    etag = app.web_models.etag(member_key)
+                    if etag and self.headers.get("If-None-Match") == etag:
+                        self._send_not_modified(etag)
+                        return
+                    data = app.web_models.read(member_key)
                     if data is None:
                         self.send_error(404)
                     else:
                         mime, _ = mimetypes.guess_type(path)
-                        self._send_bytes(data, mime or "application/octet-stream")
+                        self._send_bytes(data, mime or "application/octet-stream", etag=etag)
                     return
 
                 if path == "/api/characters":
@@ -232,7 +316,8 @@ def create_http_server(
                     app.catalog.get(character)
                     portrait = app.catalog.assets / "portraits" / f"{character}.png"
                     if portrait.is_file():
-                        self._send_bytes(portrait.read_bytes(), "image/png", cache=True)
+                        data, _, etag = _cached_static_file(portrait)
+                        self._send_bytes(data, "image/png", cache=True, etag=etag)
                         return
                     action = (query.get("action") or ["smile"])[0]
                     svg_bytes = render_character_avatar_svg(app, character, action)
@@ -248,7 +333,7 @@ def create_http_server(
                 if not candidate.is_relative_to(base.resolve()) or not candidate.is_file():
                     self.send_error(HTTPStatus.NOT_FOUND)
                     return
-                ctype, _ = mimetypes.guess_type(str(candidate))
+                data, ctype, etag = _cached_static_file(candidate)
                 if candidate.suffix == ".js":
                     ctype = "application/javascript; charset=utf-8"
                 elif candidate.suffix == ".css":
@@ -257,7 +342,7 @@ def create_http_server(
                     ctype = "text/html; charset=utf-8"
                 elif candidate.suffix == ".svg":
                     ctype = "image/svg+xml"
-                self._send_bytes(candidate.read_bytes(), ctype or "application/octet-stream")
+                self._send_bytes(data, ctype or "application/octet-stream", etag=etag)
             except ValueError:
                 self.send_error(404)
             except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
@@ -310,9 +395,12 @@ def create_http_server(
 
                 if path == "/api/game/chat":
                     msg = app.session.chat_with_girl(str(body.get("text") or ""))
+                    with app.session._lock:
+                        recent_chat = list(app.session.chat_history[-2:])
                     self._send_json({
                         "ok": True,
                         "message": msg,
+                        "recent_chat": recent_chat,
                         "relationship": app.bridge.get_relationship_snapshot(app.session.character),
                     })
                     return
@@ -352,6 +440,14 @@ def create_http_server(
 
                 if path == "/api/game/resign":
                     state = app.session.resign()
+                    self._send_json({"ok": True, "state": state})
+                    return
+
+                if path == "/api/game/timeout":
+                    state = app.session.claim_timeout(
+                        side=str(body.get("side") or ""),
+                        clocks=body.get("clocks") if isinstance(body.get("clocks"), dict) else None,
+                    )
                     self._send_json({"ok": True, "state": state})
                     return
 
@@ -419,9 +515,10 @@ def create_http_server(
                     else:
                         audio = app.tts_cloner.synthesize(text, character=character, response_format="mp3",
                                                           speed=float(voice_cfg["speed"]), timing=timing)
-                        duration = estimate_mp3_duration(audio)
+                        duration = cached_mp3_duration(audio)
                     self.send_response(HTTPStatus.OK)
                     self.send_header("Content-Type", "audio/wav" if local else "audio/mpeg")
+                    self.send_header("X-Content-Type-Options", "nosniff")
                     self.send_header("Content-Length", str(len(audio)))
                     self.send_header("Cache-Control", "no-store")
                     # Let the page sync the typewriter cursor and the mouth animation to
@@ -444,6 +541,8 @@ def create_http_server(
             except Superseded:
                 self.send_response(HTTPStatus.NO_CONTENT)
                 self.end_headers()
+            except _BodyTooLarge:
+                self.send_error(HTTPStatus.REQUEST_ENTITY_TOO_LARGE)
             except ValueError as exc:
                 self._send_json({"ok": False, "error": str(exc)}, status=400)
             except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
