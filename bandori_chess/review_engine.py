@@ -394,6 +394,7 @@ class ChessEngineService:
         *,
         custom_elo: int | None = None,
         relationship_state: dict[str, Any] | None = None,
+        force_repertoire: bool = False,
         rng: random.Random | None = None,
     ) -> dict[str, Any]:
         """Select a move blending Stockfish strength with the anime girl's personality & Elo."""
@@ -419,9 +420,9 @@ class ChessEngineService:
             elif mood in ("sad", "tired", "shy"):
                 aggression = max(0.1, aggression - 0.10)
 
-        # 1. Opening Repertoire Check (first 10 plies)
+        # 1. Opening Repertoire Check (first 10 plies, or 14 plies in opening sparring mode)
         ply_count = len(board.move_stack)
-        if ply_count < 10 and rng.random() < 0.78:
+        if (force_repertoire and ply_count < 14) or (ply_count < 10 and rng.random() < 0.78):
             pref_ecos = (
                 persona.preferred_ecos_white
                 if board.turn == chess.WHITE

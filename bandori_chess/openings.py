@@ -144,6 +144,48 @@ class OpeningBook:
     def is_book_position(self, board: chess.Board) -> bool:
         return board.epd() in self._by_epd
 
+    def describe_ecos(self, ecos: tuple[str, ...] | list[str]) -> list[dict[str, str]]:
+        seen: set[str] = set()
+        items: list[dict[str, str]] = []
+        for prefix in ecos or ():
+            code = str(prefix or "").strip().upper()
+            if not code:
+                continue
+            hit = next((row for row in RAW_OPENINGS if row[0] == code), None)
+            if hit is None:
+                hit = next((row for row in RAW_OPENINGS if row[0].startswith(code)), None)
+            if hit and hit[0] not in seen:
+                seen.add(hit[0])
+                items.append({"eco": hit[0], "name_zh": hit[1], "name_en": hit[2]})
+        return items
+
+    def suggest_book_continuations(
+        self,
+        board: chess.Board,
+        preferred_ecos: tuple[str, ...] = (),
+    ) -> list[dict[str, str]]:
+        options = self._continuations.get(board.epd(), [])
+        if not options:
+            return []
+        legal_ucis = {m.uci() for m in board.legal_moves}
+        valid = [item for item in options if item[0] in legal_ucis]
+        if not valid:
+            return []
+        if preferred_ecos:
+            fav = [
+                item for item in valid
+                if any(item[2].startswith(prefix) for prefix in preferred_ecos)
+            ]
+            if fav:
+                valid = fav
+        seen_uci: set[str] = set()
+        result: list[dict[str, str]] = []
+        for uci, san, eco, zh in valid:
+            if uci not in seen_uci:
+                seen_uci.add(uci)
+                result.append({"uci": uci, "san": san, "eco": eco, "name_zh": zh})
+        return result
+
     def pick_repertoire_move(
         self,
         board: chess.Board,

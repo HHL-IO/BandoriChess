@@ -1,4 +1,5 @@
 """Relationship scoring adapted from BANDORI-PET-REV; dedicated chess records."""
+from collections import Counter
 from contextlib import closing
 from datetime import datetime
 import json
@@ -169,6 +170,8 @@ class Relationships:
                 user_color TEXT, elo INTEGER, opening_name TEXT, result TEXT, winner TEXT,
                 reason_zh TEXT, plies INTEGER, accuracy REAL, start_fen TEXT, pgn TEXT,
                 mistakes_json TEXT)""")
+            db.execute("""CREATE TABLE IF NOT EXISTS wardrobe_prefs (
+                character TEXT PRIMARY KEY, costume TEXT DEFAULT '', random_costume INTEGER DEFAULT 0)""")
 
     def snapshot(self, player, character):
         with closing(sqlite3.connect(self.path)) as db:
@@ -323,3 +326,157 @@ class Relationships:
                         "played_at": d["played_at"],
                     })
         return {"matches": matches, "mistakes": mistakes}
+
+    def next_unsolved_mistake(
+        self, *, exclude_match_key: str = "", exclude_ply: int = -1
+    ) -> tuple[dict | None, int]:
+        archive = self.list_archive(limit=80)
+        unsolved = [m for m in archive["mistakes"] if not m.get("solved")]
+        total_unsolved = len(unsolved)
+        if not unsolved:
+            return None, 0
+        for item in unsolved:
+            if not (item["match_key"] == str(exclude_match_key) and int(item.get("ply", -1)) == int(exclude_ply)):
+                return item, total_unsolved
+        return unsolved[0], total_unsolved
+
+    def save_wardrobe_pref(self, character: str, costume: str, random_costume: bool) -> None:
+        char_id = str(character or "").strip()
+        if not char_id:
+            return
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute(
+                """INSERT OR REPLACE INTO wardrobe_prefs (character, costume, random_costume)
+                   VALUES (?, ?, ?)""",
+                (char_id, str(costume or ""), 1 if random_costume else 0),
+            )
+
+    def get_wardrobe_prefs(self) -> dict[str, dict]:
+        with closing(sqlite3.connect(self.path)) as db:
+            db.row_factory = sqlite3.Row
+            rows = db.execute("SELECT character, costume, random_costume FROM wardrobe_prefs").fetchall()
+        return {
+            str(r["character"]): {
+                "costume": str(r["costume"] or ""),
+                "random_costume": bool(r["random_costume"]),
+            }
+            for r in rows
+        }
+
+    @staticmethod
+    def _summarize_character_rows(rows: list[dict], rel: dict) -> dict:
+        wins = draws = losses = 0
+        streak = 0
+        streak_locked = False
+        best_acc: float | None = None
+        openings: Counter[str] = Counter()
+        last_match: dict | None = None
+
+        for r in rows:
+            acc = r.get("accuracy")
+            if acc is not None:
+                val = round(float(acc), 1)
+                best_acc = val if best_acc is None else max(best_acc, val)
+            op = str(r.get("opening_name") or "").strip()
+            if op and not op.startswith("---"):
+                openings[op] += 1
+
+            winner = str(r.get("winner") or "")
+            res = str(r.get("result") or "*")
+            if winner not in ("white", "black", "draw") and res not in ("1-0", "0-1", "1/2-1/2"):
+                continue
+            u_col = str(r.get("user_color") or "white")
+            if winner == "draw" or res == "1/2-1/2":
+                outcome = "draw"
+                draws += 1
+                streak_locked = True
+            elif winner == u_col or (not winner and ((res == "1-0" and u_col == "white") or (res == "0-1" and u_col == "black"))):
+                outcome = "user_win"
+                wins += 1
+                if not streak_locked:
+                    if streak >= 0:
+                        streak += 1
+                    else:
+                        streak_locked = True
+            else:
+                outcome = "ai_win"
+                losses += 1
+                if not streak_locked:
+                    if streak <= 0:
+                        streak -= 1
+                    else:
+                        streak_locked = True
+
+            if last_match is None:
+                last_match = {
+                    "played_at": str(r.get("played_at") or ""),
+                    "outcome": outcome,
+                    "reason_zh": str(r.get("reason_zh") or ""),
+                    "opening_name": op or "标准开局",
+                    "accuracy": round(float(acc), 1) if acc is not None else None,
+                    "plies": int(r.get("plies") or 0),
+                }
+
+        fav_opening = ""
+        if openings:
+            non_std = [(k, v) for k, v in openings.items() if k != "A00 标准开局"]
+            pool = non_std if non_std else list(openings.items())
+            fav_opening = max(pool, key=lambda kv: kv[1])[0]
+
+        return {
+            "games": wins + draws + losses,
+            "wins": wins,
+            "draws": draws,
+            "losses": losses,
+            "streak": streak,
+            "best_accuracy": best_acc,
+            "favorite_opening": fav_opening,
+            "last_match": last_match,
+            "affection": rel.get("affection", 50),
+            "affection_label": rel.get("affection_label", "普通"),
+            "trust": rel.get("trust", 50),
+            "familiarity": rel.get("familiarity", 20),
+        }
+
+    def character_memory(self, player: str, character: str, *, exclude_match_key: str = "") -> dict:
+        rel = self.snapshot(player, character)
+        with closing(sqlite3.connect(self.path)) as db:
+            db.row_factory = sqlite3.Row
+            rows = db.execute(
+                """SELECT match_key, played_at, user_color, opening_name, result, winner, reason_zh, plies, accuracy
+                   FROM match_history WHERE character=? AND match_key!=? ORDER BY rowid DESC""",
+                (str(character), str(exclude_match_key or "")),
+            ).fetchall()
+        return self._summarize_character_rows([dict(r) for r in rows], rel)
+
+    def all_character_summaries(self, player: str) -> dict[str, dict]:
+        prefs = self.get_wardrobe_prefs()
+        with closing(sqlite3.connect(self.path)) as db:
+            db.row_factory = sqlite3.Row
+            rel_rows = db.execute(
+                "SELECT character, affection, trust, familiarity, mood FROM relationships WHERE player=?",
+                (str(player or ""),),
+            ).fetchall()
+            match_rows = db.execute(
+                """SELECT character, played_at, user_color, opening_name, result, winner, reason_zh, plies, accuracy
+                   FROM match_history ORDER BY rowid DESC"""
+            ).fetchall()
+        rels: dict[str, dict] = {}
+        for r in rel_rows:
+            d = dict(r)
+            d["affection_label"] = affection_label(d["affection"])
+            rels[str(d["character"])] = d
+        grouped: dict[str, list[dict]] = {}
+        for r in match_rows:
+            d = dict(r)
+            grouped.setdefault(str(d["character"]), []).append(d)
+
+        keys = set(rels) | set(grouped) | set(prefs)
+        out: dict[str, dict] = {}
+        default_rel = {"affection": 50, "affection_label": "普通", "trust": 50, "familiarity": 20}
+        for k in keys:
+            summary = self._summarize_character_rows(grouped.get(k, []), rels.get(k, default_rel))
+            if k in prefs:
+                summary["wardrobe"] = prefs[k]
+            out[k] = summary
+        return out

@@ -7,6 +7,8 @@ from pathlib import Path
 import random
 from typing import Any
 
+from bandori_chess.openings import OPENING_BOOK
+
 
 @dataclass(frozen=True)
 class ChessPersona:
@@ -43,6 +45,8 @@ class ChessPersona:
             "positional_weight": round(self.positional_weight, 2),
             "preferred_ecos_white": list(self.preferred_ecos_white),
             "preferred_ecos_black": list(self.preferred_ecos_black),
+            "signature_openings_white": OPENING_BOOK.describe_ecos(self.preferred_ecos_white),
+            "signature_openings_black": OPENING_BOOK.describe_ecos(self.preferred_ecos_black),
         }
 
 

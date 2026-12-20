@@ -295,10 +295,29 @@ def create_http_server(
                     return
 
                 if path == "/api/characters":
+                    summaries = app.bridge.get_character_summaries_public()
+                    default_record = {
+                        "games": 0,
+                        "wins": 0,
+                        "draws": 0,
+                        "losses": 0,
+                        "streak": 0,
+                        "best_accuracy": None,
+                        "favorite_opening": "",
+                        "last_match": None,
+                        "affection": 50,
+                        "affection_label": "普通",
+                        "trust": 50,
+                        "familiarity": 20,
+                    }
+                    characters = []
+                    for c in app.catalog.list_all():
+                        rec = summaries.get(c["character"], default_record)
+                        characters.append({**c, "record": rec})
                     self._send_json({
                         "ok": True,
                         "bands": app.catalog.list_bands(),
-                        "characters": app.catalog.list_all(),
+                        "characters": characters,
                     })
                     return
 
@@ -369,6 +388,8 @@ def create_http_server(
                         custom_elo=body.get("custom_elo"),
                         time_control=str(body.get("time_control") or "rapid_10_0"),
                         commentary_mode=str(body.get("commentary_mode") or "smart"),
+                        opening_coach=body.get("opening_coach") is True,
+                        persist_wardrobe=("costume" in body or "random_costume" in body),
                         start_fen=str(body.get("start_fen") or ""),
                     )
                     self._send_json({"ok": True, "state": state})
@@ -469,6 +490,16 @@ def create_http_server(
                         int(body.get("ply") or 1),
                     )
                     self._send_json({"ok": True, "state": state})
+                    return
+
+                if path == "/api/archive/drill_next":
+                    app.local_voice.cancel()
+                    raw_ply = body.get("exclude_ply")
+                    res = app.session.drill_next_mistake(
+                        exclude_match_key=str(body.get("exclude_match_key") or ""),
+                        exclude_ply=int(raw_ply) if raw_ply is not None else -1,
+                    )
+                    self._send_json({"ok": True, **res})
                     return
 
                 if path == "/api/archive/load":

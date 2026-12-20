@@ -66,6 +66,8 @@
           <button class="nav-step-btn" id="btnNavEnd" title="最新局面 (End)">⏭</button>
         </div>
 
+        <div class="drill-banner hidden" id="drillBanner" role="region" aria-label="错题闯关状态"></div>
+
         <div class="moves-table-wrap" id="movesTableWrap">
           <table class="moves-table">
             <thead>
@@ -395,6 +397,11 @@
               </select>
             </label>
           </div>
+
+          <label class="opening-coach-toggle">
+            <input type="checkbox" id="setupOpeningCoach" />
+            <span>📖 少女拿手开局陪练（前 10 手引导她的代表开局，脱谱时温和提醒主变思路）</span>
+          </label>
         </div>
       </div>
       <div class="modal-footer">

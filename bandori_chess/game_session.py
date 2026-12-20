@@ -116,6 +116,8 @@ class ChessGameSession:
         self.custom_elo: int | None = None
         self.time_control: str = "rapid_10_0"
         self.commentary_mode: str = "smart"  # smart | every_turn | quiet
+        self.opening_coach: bool = False
+        self._last_opening_tip: str = ""
         self.start_fen: str = chess.STARTING_FEN
         self.board: chess.Board = chess.Board()
         self.move_records: list[dict[str, Any]] = []
@@ -151,6 +153,8 @@ class ChessGameSession:
         custom_elo: int | None = None,
         time_control: str = "rapid_10_0",
         commentary_mode: str = "smart",
+        opening_coach: bool = False,
+        persist_wardrobe: bool = False,
         start_fen: str = "",
         generate_greeting: bool = True,
     ) -> dict[str, Any]:
@@ -166,6 +170,10 @@ class ChessGameSession:
             self.costume_name = choices.get(costume, "")
             self.random_costume = random_costume
             self.character = persona.character
+            if persist_wardrobe:
+                self.bridge.relationships.save_wardrobe_pref(
+                    persona.character, "" if random_costume else costume, random_costume
+                )
             if user_color == "random":
                 self.user_color = random.choice([chess.WHITE, chess.BLACK])
             else:
@@ -174,6 +182,8 @@ class ChessGameSession:
             self.custom_elo = int(custom_elo) if custom_elo and int(custom_elo) >= 400 else None
             self.time_control = str(time_control or "rapid_10_0")
             self.commentary_mode = commentary_mode if commentary_mode in ("smart", "every_turn", "quiet") else "smart"
+            self.opening_coach = bool(opening_coach)
+            self._last_opening_tip = ""
 
             fen_to_use = str(start_fen or "").strip() or chess.STARTING_FEN
             try:
@@ -203,12 +213,23 @@ class ChessGameSession:
                 self._play_ai_turn_unlocked()
 
             if generate_greeting:
+                coach_intro = ""
+                if self.opening_coach:
+                    sig_ecos = (
+                        persona.preferred_ecos_white
+                        if ai_color == chess.WHITE
+                        else persona.preferred_ecos_black
+                    )
+                    sig_desc = OPENING_BOOK.describe_ecos(sig_ecos)
+                    sig_names = " / ".join(f"{x['eco']} {x['name_zh']}" for x in sig_desc)
+                    if sig_names:
+                        coach_intro = f"本局开启了你的【拿手开局陪练模式】（你擅长：{sig_names}），请顺带热情邀请用户一起走你拿手的开局体系！"
                 self.pending_commentary = {
                     "type": "greeting",
                     "event_key": "greeting",
                     "prompt": (
                         f"新的一局国际象棋开始了！你执{'白先行并刚刚走出了第一步 ' + self.move_records[-1]['san'] if self.move_records else ('白' if ai_color == chess.WHITE else '黑')}，"
-                        f"用户执{'白' if self.user_color == chess.WHITE else '黑'}。请用符合你性格的台词向用户打个开局招呼吧！"
+                        f"用户执{'白' if self.user_color == chess.WHITE else '黑'}。{coach_intro}请用符合你性格的台词向用户打个开局招呼吧！"
                     ),
                 }
             self._save_snapshot_unlocked()
@@ -241,6 +262,12 @@ class ChessGameSession:
                 raise ValueError(f"非法着法: {uci}")
 
             prev_len = len(self.move_records)
+            opening_book_opts: list[dict[str, str]] = []
+            if self.opening_coach and prev_len < 12 and self.start_fen == chess.STARTING_FEN:
+                persona_cur = self.catalog.get(self.character)
+                pref_ecos = persona_cur.preferred_ecos_white + persona_cur.preferred_ecos_black
+                opening_book_opts = OPENING_BOOK.suggest_book_continuations(self.board, pref_ecos)
+
             prev_opp_err = bool(
                 self.move_records
                 and self.move_records[-1]["classification"] in ("mistake", "blunder")
@@ -256,6 +283,35 @@ class ChessGameSession:
             self._revision += 1
             self.move_records.append(user_cls)
             self.last_review = None
+
+            opening_coach_commentary = None
+            if opening_book_opts:
+                in_book = any(o["uci"] == move.uci() for o in opening_book_opts) or OPENING_BOOK.is_book_position(self.board)
+                if not in_book and user_cls["classification"] != "brilliant":
+                    examples = " 或 ".join(
+                        f"`{o['san']}`（{o['eco']} {o['name_zh']}）" for o in opening_book_opts[:2]
+                    )
+                    plain_examples = " 或 ".join(
+                        f"{o['san']}（{o['eco']} {o['name_zh']}）" for o in opening_book_opts[:2]
+                    )
+                    self._last_opening_tip = (
+                        f"刚才第 {user_cls['ply']} 手走 {user_cls['san']} 已经离开理论谱着啦；"
+                        f"如果要顺着主变练习，这里常见谱着是 {plain_examples}。"
+                    )
+                    user_cls["opening_tip"] = self._last_opening_tip
+                    if self.commentary_mode != "quiet":
+                        opening_coach_commentary = {
+                            "type": "opening_coach",
+                            "event_key": "opening_coach",
+                            "prompt": (
+                                f"当前处于【拿手开局陪练模式】。用户刚刚在第 {user_cls['ply']} 手走出了 `{user_cls['san']}`，离开了开局主变谱着；"
+                                f"在这个位置，理论谱着通常推荐走 {examples}。请结合你的随后回招与角色性格，温柔自然地提醒他主变谱着下法与战略意图（1～2句话）！"
+                            ),
+                        }
+                else:
+                    self._last_opening_tip = ""
+            else:
+                self._last_opening_tip = ""
 
             ai_rec = None
             if not self.is_finished() and self.board.turn != self.user_color:
@@ -296,6 +352,8 @@ class ChessGameSession:
             self.pending_commentary = (
                 drill_commentary
                 if (drill_commentary and not self.is_finished())
+                else opening_coach_commentary
+                if (opening_coach_commentary and not self.is_finished())
                 else self._decide_turn_commentary_unlocked(user_cls, ai_rec)
             )
             if self.is_finished():
@@ -319,6 +377,7 @@ class ChessGameSession:
             persona,
             custom_elo=self.custom_elo,
             relationship_state=rel,
+            force_repertoire=self.opening_coach,
         )
         ai_move: chess.Move = choice["move"]
         prev_opp_err = bool(
@@ -538,8 +597,8 @@ class ChessGameSession:
                 raise ValueError("还没有走棋，无法悔棋")
             self._revision += 1
             self.custom_result = None
-            self.drill_target = None
             self.last_review = None
+            self._last_opening_tip = ""
             # Pop until it's user's turn again (usually 2 plies, or 1 ply if AI hadn't moved)
             popped = 0
             while self.move_records and (popped == 0 or self.board.turn != self.user_color):
@@ -569,8 +628,8 @@ class ChessGameSession:
             self._revision += 1
             self.pending_commentary = None
             self.custom_result = None
-            self.drill_target = None
             self.last_review = None
+            self._last_opening_tip = ""
             while len(self.move_records) > target_keep:
                 self.board.pop()
                 self.move_records.pop()
@@ -750,6 +809,8 @@ class ChessGameSession:
             self._moods.clear()
             self.custom_result = None
             self.drill_target = None
+            self.opening_coach = False
+            self._last_opening_tip = ""
             self.last_review = review
             # An imported game is a new game: the old conversation belonged to the
             # previous board and must not leak into this one. Keep it consistent with
@@ -1012,6 +1073,19 @@ class ChessGameSession:
             self._save_snapshot_unlocked()
             return self.serialize_state()
 
+    def drill_next_mistake(self, *, exclude_match_key: str = "", exclude_ply: int = -1) -> dict[str, Any]:
+        with self._lock:
+            cur = self.drill_target or {}
+            ex_key = str(exclude_match_key or cur.get("match_key") or "")
+            ex_ply = int(exclude_ply if exclude_ply >= 0 else cur.get("ply", -1))
+            nxt, remaining = self.bridge.relationships.next_unsolved_mistake(
+                exclude_match_key=ex_key, exclude_ply=ex_ply
+            )
+            if nxt is None:
+                return {"done": True, "remaining_unsolved": 0, "state": self.serialize_state()}
+            state = self.drill_mistake(str(nxt["match_key"]), int(nxt["ply"]))
+            return {"done": False, "remaining_unsolved": remaining, "state": state}
+
     def load_archived_match(self, match_key: str) -> dict[str, Any]:
         match = self.bridge.relationships.get_match(match_key)
         if not match or not match.get("pgn"):
@@ -1048,6 +1122,7 @@ class ChessGameSession:
             "custom_elo": self.custom_elo,
             "time_control": self.time_control,
             "commentary_mode": self.commentary_mode,
+            "opening_coach": self.opening_coach,
             "start_fen": self.start_fen,
             "move_records": self.move_records,
             "moods": {str(k): asdict(v) for k, v in self._moods.items()},
@@ -1115,6 +1190,8 @@ class ChessGameSession:
             self.time_control = str(data.get("time_control") or "rapid_10_0")
             cm = str(data.get("commentary_mode") or "smart")
             self.commentary_mode = cm if cm in ("smart", "every_turn", "quiet") else "smart"
+            self.opening_coach = bool(data.get("opening_coach"))
+            self._last_opening_tip = ""
             self.start_fen = start_fen
             self.board = board
             self.move_records = records
@@ -1233,6 +1310,8 @@ class ChessGameSession:
         mood = self._table_mood(self.game_outcome_dict())
         return {
             "revision": self._revision,
+            "match_key": self._match_key,
+            "opening_tip": self._last_opening_tip,
             "mood_prompt": mood.prompt(),
             "encourage": mood.event == "encourage" and mood.strength == 2,
             "effective_elo": self.custom_elo or persona.elo,
@@ -1265,6 +1344,11 @@ class ChessGameSession:
                 if ksq is not None:
                     check_sq = chess.square_name(ksq)
 
+            drill_public = None
+            if self.drill_target is not None:
+                _, rem_unsolved = self.bridge.relationships.next_unsolved_mistake()
+                drill_public = {**self.drill_target, "remaining_unsolved": rem_unsolved}
+
             return {
                 "character": self.character,
                 "costume": self.costume,
@@ -1282,6 +1366,7 @@ class ChessGameSession:
                 "time_control": self.time_control,
                 "clocks": self.clocks,
                 "commentary_mode": self.commentary_mode,
+                "opening_coach": self.opening_coach,
                 "opening": opening,
                 "material": mat,
                 "legal_moves": legal_moves_map(self.board) if not outcome["over"] else {},
@@ -1294,7 +1379,7 @@ class ChessGameSession:
                     "pv_san": self.latest_eval.get("pv_san") or [],
                 },
                 "outcome": outcome,
-                "drill": self.drill_target,
+                "drill": drill_public,
                 "table_mood": self._table_mood(outcome).public(),
                 "has_pending_commentary": self.pending_commentary is not None,
                 "chat_history": self.chat_history,

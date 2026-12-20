@@ -85,7 +85,8 @@ def run(cloud):
             assert trace['kind'] == 'move' and trace['source'] == 'offline'
             assert trace['commentaryStart'] <= trace['landed'] <= trace['subtitle']
             assert trace['commentaryStart'] <= trace['commentaryEnd'] <= trace['request']
-            assert trace['landed'] <= trace['request'] <= trace['response'] <= trace['decodeStart'] <= trace['decodeEnd'] <= trace['playing']
+            assert trace['request'] <= trace['response'] <= trace['decodeStart'] <= trace['decodeEnd'] <= trace['playing']
+            assert trace['landed'] <= trace['playing']
         page.fill("#chatInput", "你觉得这个开局怎么样？请简短回答。")
         with page.expect_response("**/api/game/chat", timeout=35000) as response:
             page.click("#btnSendChat")
@@ -231,7 +232,14 @@ def run(cloud):
         page.evaluate("window.__bandoriChess.App.voice.enabled=false")
         page.click("#btnOpenNewGameModal")
         assert page.is_checked("#setupRandomCostume")
-        print("manual, switch player, random, reload:", costume, outfit)
+        # Switching back to Soyo in the picker restores her saved costume (costume) and unchecks random
+        page.locator(".char-card").filter(has_text="长崎素世").click()
+        assert not page.is_checked("#setupRandomCostume")
+        assert page.input_value("#setupCostume") == costume
+        assert "拿手开局" in page.inner_text("#selectedPersonaDetail")
+        page.locator(".char-card").filter(has_text="千早爱音").click()
+        assert page.is_checked("#setupRandomCostume")
+        print("manual, switch player, per-char wardrobe memory, random, reload:", costume, outfit)
         page.set_input_files("#webFolder", ROOT / "web_stage/public/lin")
         assert page.input_value("#setupCostume") == "local:lin"
         page.click("#btnConfirmStartGame")

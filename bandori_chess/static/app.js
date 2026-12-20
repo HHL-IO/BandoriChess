@@ -165,6 +165,8 @@
     voiceSeq: 0,
     voiceRequest: null,
     commentarySeq: 0,
+    lastActorTapAt: 0,
+    actorTapStep: 0,
   };
 
   // ── Small helpers ──────────────────────────────────────────────────────
@@ -1176,6 +1178,7 @@
       }
       if (st.outcome?.over) {
         SoundFX.play("end");
+        refreshCharactersCatalog();
         if (App.activeTab === "archive") refreshArchivePanel();
       }
     } catch (err) {
@@ -1216,12 +1219,30 @@
       trace.mark("commentaryStart");
       const res = await apiPost("/api/game/commentary");
       trace.mark("commentaryEnd");
+      if (seq !== App.commentarySeq || !res.message || !App.state) return;
+
+      // Prefetch TTS audio & pre-decode 25Hz lip-sync levels while the board move animation
+      // is still in flight, without revealing subtitle or audio before `landed` resolves.
+      let prefetched = null;
+      const character = App.state.character;
+      const speech = App.voice.enabled && App.voice.available ? speechTextFor(res.message) : "";
+      if (landed && speech) {
+        const vSeq = stopCurrentAudio();
+        const promise = fetchDecodedVoice(
+          "/api/tts/speak",
+          { text: speech, character },
+          { seq: vSeq, trace }
+        );
+        promise.catch(() => {});
+        prefetched = { seq: vSeq, character, speech, promise };
+      }
+
       // Generate during the slide, but never comment on an unrevealed move.
       if (landed) await landed;
-      if (seq !== App.commentarySeq || !res.message || !App.state) return;
+      if (seq !== App.commentarySeq || !App.state) return;
       App.state.chat_history = mergeChatHistory(App.state.chat_history, [res.message]);
       if (res.relationship) App.state.relationship = res.relationship;
-      renderCompanionStage(trace);
+      renderCompanionStage(trace, prefetched);
     } catch (_) {
       /* commentary is optional */
     } finally {
@@ -1280,6 +1301,7 @@
     renderBoardView({ animate: false });
     renderEvalBar();
     renderMovesTable();
+    renderDrillBanner();
     renderCompanionStage();
     renderGameOverBanner();
     renderTurnChip();
@@ -1423,7 +1445,7 @@
     lbl.classList.toggle("black-adv", wPct < 50);
   }
 
-  function renderCompanionStage(trace) {
+  function renderCompanionStage(trace, prefetched = null) {
     const s = App.state;
     if (!s) return;
     const p = s.persona;
@@ -1453,7 +1475,7 @@
       App.subtitleKey = latestKey;
       App.subtitleExpanded = false;
       subtitleIndex = assistantMessages.length - 1;
-      galPresentLine(latestMsg, s.character, trace);
+      galPresentLine(latestMsg, s.character, trace, prefetched);
       App.renderedSubtitleKey = latestKey;
     } else if (!msgKey && App.lastPresentedKey) {
       App.lastPresentedKey = "";
@@ -1718,37 +1740,51 @@
     };
   }
 
-  async function requestVoice(path, payload, { onSample, line = null } = {}) {
-    const seq = stopCurrentAudio();
-    if (line) App.webActor?.present(line, null, [], true);
+  async function fetchDecodedVoice(path, payload, { seq, trace = null, onSample = null } = {}) {
     const request = new AbortController();
     App.voiceRequest = request;
     try {
-      line?.trace.mark("request");
+      trace?.mark("request");
       const resp = await fetch(path, {
-        method: "POST", signal: request.signal,
+        method: "POST",
+        signal: request.signal,
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
       });
-      if (resp.status === 503 && App.voice.provider === 'local') throw new Error('请接通电源后再使用本地语音');
+      if (resp.status === 503 && App.voice.provider === "local") {
+        throw new Error("请接通电源后再使用本地语音");
+      }
       if (!resp.ok) throw new Error(`语音服务暂不可用 (${resp.status})`);
       const blob = await resp.blob();
-      if (line) {
-        line.trace.mark("response");
+      if (trace) {
+        trace.mark("response");
         const source = resp.headers.get("X-Audio-Source");
-        line.trace.record.source = ["cache", "synthesis", "offline", "local"].includes(source) ? source : "unknown";
+        trace.record.source = ["cache", "synthesis", "offline", "local"].includes(source) ? source : "unknown";
       }
-      if (!blob.size || seq !== App.voiceSeq || payload.character !== App.state?.character) return;
+      if (!blob.size || seq !== App.voiceSeq || payload.character !== App.state?.character) return null;
       const spoken = resp.headers.get("X-Speech-Text");
       if (onSample && spoken) {
         try { onSample(decodeURIComponent(escape(atob(spoken)))); } catch (_) {}
       }
-      await playAudioBlob(blob, seq, payload.character, line);
+      trace?.mark("decodeStart");
+      const levels = App.webActor ? await voiceLevels(blob).catch(() => []) : [];
+      trace?.mark("decodeEnd");
+      if (seq !== App.voiceSeq || payload.character !== App.state?.character) return null;
+      return { blob, levels, seq, character: payload.character };
     } catch (err) {
       if (seq === App.voiceSeq) throw err;
+      return null;
     } finally {
       if (App.voiceRequest === request) App.voiceRequest = null;
     }
+  }
+
+  async function requestVoice(path, payload, { onSample, line = null } = {}) {
+    const seq = stopCurrentAudio();
+    if (line) App.webActor?.present(line, null, [], true);
+    const decoded = await fetchDecodedVoice(path, payload, { seq, trace: line?.trace, onSample });
+    if (!decoded) return;
+    await playDecodedAudio(decoded, line);
   }
 
   function playGirlVoiceDirect(text, character, line) {
@@ -1784,13 +1820,9 @@
     return levels.map((v) => v < 0.003 ? 0 : Math.min(100, Math.round(150 * v / peak)));
   }
 
-  async function playAudioBlob(blob, seq, character, line) {
-    if (seq !== App.voiceSeq) return;
-    line?.trace.mark("decodeStart");
-    const levels = App.webActor
-      ? await voiceLevels(blob).catch(() => []) : [];
-    line?.trace.mark("decodeEnd");
-    if (seq !== App.voiceSeq || character !== App.state?.character) return;
+  async function playDecodedAudio(decoded, line) {
+    const { blob, levels, seq, character } = decoded || {};
+    if (!blob || seq !== App.voiceSeq || character !== App.state?.character) return;
     const url = URL.createObjectURL(blob);
     const audio = new Audio();
     audio.volume = App.voice.volume;
@@ -1929,21 +1961,35 @@
    * Play one girl line in galgame style: subtitle + portrait acting immediately,
    * audio and lip-sync layered on as soon as the voice is available.
    */
-  function galPresentLine(msg, character, trace = startTiming("dialogue")) {
+  function galPresentLine(msg, character, trace = startTiming("dialogue"), prefetched = null) {
     if (!msg) return;
     const text = String(msg.text || "").trim();
     if (!text) return;
     const line = linePerformance(msg, trace);
+    const reusePrefetch = Boolean(
+      prefetched &&
+      prefetched.seq === App.voiceSeq &&
+      prefetched.character === character
+    );
     galCancelTypewrite();
-    stopCurrentAudio();
+    if (!reusePrefetch) stopCurrentAudio();
     galResetSubtitle();
     galTypewrite(text, {trace});
     const speech = App.voice.enabled && App.voice.available && speechTextFor(msg);
     if (!speech) {
+      if (reusePrefetch) stopCurrentAudio();
       if (character === App.state?.character) App.webActor?.present(line);
       return;
     }
-    playGirlVoiceDirect(speech, character, line).catch((err) => {
+    const playPromise = reusePrefetch
+      ? (async () => {
+          App.webActor?.present(line, null, [], true);
+          const decoded = await prefetched.promise;
+          if (!decoded) return;
+          await playDecodedAudio(decoded, line);
+        })()
+      : playGirlVoiceDirect(speech, character, line);
+    playPromise.catch((err) => {
       if (character === App.state?.character) App.webActor?.present(line);
       toast(err.name === "NotAllowedError" ? "浏览器已暂停自动播放，可点击复读" :
         "这句语音未能播放，可点击复读", "warn", 3000);
@@ -1981,6 +2027,7 @@
       if (seq !== App.gameSeq) return;
       SoundFX.play("end");
       applyState(res.state, { snapToEnd: true, mergeChat: true });
+      refreshCharactersCatalog();
       if (App.activeTab === "archive") refreshArchivePanel();
       if (res.state.has_pending_commentary) triggerAsyncCommentary();
     } catch (_) {
@@ -2161,6 +2208,91 @@
     } catch (err) {
       toast("读取错题与历史失败：" + err.message, "error");
     }
+  }
+
+  function renderDrillBanner() {
+    const box = $("drillBanner");
+    if (!box) return;
+    const d = App.state?.drill;
+    if (!d) {
+      box.classList.add("hidden");
+      box.classList.remove("is-solved");
+      box.innerHTML = "";
+      return;
+    }
+    box.classList.remove("hidden");
+    box.classList.toggle("is-solved", d.status === "solved");
+    const rem = Number(d.remaining_unsolved || 0);
+    const textEl = document.createElement("div");
+    textEl.className = "drill-banner-text";
+    const btns = document.createElement("div");
+    btns.className = "drill-banner-btns";
+
+    if (d.status === "solved") {
+      textEl.textContent = `✅ 错题已攻克（走出 ${d.played_san || d.best_move_san}）${rem > 0 ? `· 还剩 ${rem} 道待攻克` : "· 错题已全部攻克！"}`;
+      if (rem > 0) {
+        const bNext = document.createElement("button");
+        bNext.type = "button";
+        bNext.className = "tiny-btn warn";
+        bNext.textContent = "🎯 下一道错题";
+        bNext.onclick = () => startNextMistakeDrill(bNext);
+        btns.appendChild(bNext);
+      }
+    } else if (d.status === "missed") {
+      textEl.textContent = `💡 刚才 ${d.played_san || "这一步"} 仍有破绽（上次失误：${d.original_san}）`;
+      const bRetry = document.createElement("button");
+      bRetry.type = "button";
+      bRetry.className = "tiny-btn warn";
+      bRetry.textContent = "↩️ 重试本题";
+      bRetry.onclick = () => takeback(bRetry);
+      btns.appendChild(bRetry);
+      if (rem > 1) {
+        const bSkip = document.createElement("button");
+        bSkip.type = "button";
+        bSkip.className = "tiny-btn";
+        bSkip.textContent = "下一题 ›";
+        bSkip.onclick = () => startNextMistakeDrill(bSkip);
+        btns.appendChild(bSkip);
+      }
+    } else {
+      textEl.textContent = `🎯 错题闯关 · 找出比上次 ${d.original_san}（${d.label_zh || "失误"}）更好的走法`;
+      if (rem > 1) {
+        const bSkip = document.createElement("button");
+        bSkip.type = "button";
+        bSkip.className = "tiny-btn";
+        bSkip.textContent = "换一题 ›";
+        bSkip.onclick = () => startNextMistakeDrill(bSkip);
+        btns.appendChild(bSkip);
+      }
+    }
+    box.replaceChildren(textEl, btns);
+  }
+
+  async function startNextMistakeDrill(btn) {
+    if (!guardIdle()) return;
+    await withButton(btn, "…", async () => {
+      try {
+        interruptTurn();
+        const cur = App.state?.drill || {};
+        const res = await apiPost("/api/archive/drill_next", {
+          exclude_match_key: cur.match_key || "",
+          exclude_ply: typeof cur.ply === "number" ? cur.ply : -1,
+        });
+        if (res.done) {
+          toast("🎉 所有收录的错题都已攻克啦！", "success");
+          renderDrillBanner();
+          return;
+        }
+        App.gameSeq++;
+        $("gameOverBanner").classList.add("hidden");
+        applyState(res.state, { autoFlip: true, resetClock: true, snapToEnd: true });
+        switchSidebarTab("play");
+        toast(`已切换至下一道错题（剩余 ${res.remaining_unsolved} 道待攻克）`, "success");
+        if (res.state.has_pending_commentary) triggerAsyncCommentary();
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    });
   }
 
   async function startMistakeDrill(matchKey, ply, btn) {
@@ -2366,6 +2498,7 @@
         interruptTurn();
         const res = await apiPost("/api/game/resign");
         applyState(res.state, { mergeChat: true });
+        refreshCharactersCatalog();
         if (res.state.has_pending_commentary) triggerAsyncCommentary();
       } catch (err) {
         toast(err.message, "error");
@@ -2374,18 +2507,36 @@
   }
 
   // ── Character picker ───────────────────────────────────────────────────
+  async function refreshCharactersCatalog() {
+    try {
+      const data = await apiGet("/api/characters");
+      App.catalogBands = data.bands || [];
+      App.catalogChars = data.characters || [];
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
   async function openNewGameModal() {
     try {
       App.pickerChar = App.state?.character || "";
       $("setupRandomCostume").checked = !!App.state?.random_costume;
+      if ($("setupOpeningCoach")) $("setupOpeningCoach").checked = !!App.state?.opening_coach;
       if (!App.catalogChars.length) {
         const data = await apiGet("/api/characters");
         App.catalogBands = data.bands || [];
         App.catalogChars = data.characters || [];
+      } else {
+        refreshCharactersCatalog().then((ok) => {
+          if (ok && !$("newGameModal").classList.contains("hidden")) {
+            renderCharGrid();
+          }
+        });
       }
       renderBandFilters();
       renderCharGrid();
-      renderSelectedPersonaDetail();
+      renderSelectedPersonaDetail({ syncWardrobe: false });
       $("newGameModal").classList.remove("hidden");
     } catch (err) {
       toast("角色列表加载失败：" + err.message, "error");
@@ -2420,39 +2571,72 @@
     for (const c of list) {
       const card = document.createElement("div");
       card.className = `char-card ${App.pickerChar === c.character ? "selected" : ""}`;
+      const rec = c.record || {};
+      const recHtml = rec.games > 0
+        ? `<div class="char-record-line">⚔️ ${rec.wins}胜${rec.draws}和${rec.losses}负 · 💖${rec.affection ?? 50}</div>`
+        : (rec.affection && rec.affection !== 50
+            ? `<div class="char-record-line">💖 好感 ${rec.affection}（${escapeHtml(rec.affection_label || "普通")}）</div>`
+            : "");
       card.innerHTML = `
         <img src="/api/avatar/${c.character}" alt="${escapeHtml(c.display_name)}" loading="lazy" />
         <div class="char-card-info">
           <div class="char-card-name">${escapeHtml(c.display_name)}</div>
           <div class="char-card-elo">♟ ${c.elo}</div>
           <div class="char-tags">${c.costumes.length ? `${c.costumes.length} 套服装` : "示例立绘"}</div>
+          ${recHtml}
         </div>
       `;
       card.onclick = () => {
         if (App.pickerChar === c.character) return;
         App.pickerChar = c.character;
         renderCharGrid();
-        renderSelectedPersonaDetail();
+        renderSelectedPersonaDetail({ syncWardrobe: true });
       };
       grid.appendChild(card);
     }
   }
 
-  function renderSelectedPersonaDetail() {
+  function renderSelectedPersonaDetail({ syncWardrobe = false } = {}) {
     const c = App.catalogChars.find((x) => x.character === App.pickerChar) || App.catalogChars[0];
     if (!c) return;
     const outfits = c.costumes || [];
     const random = $("setupRandomCostume");
     random.disabled = outfits.length < 2;
+    const savedWardrobe = c.record?.wardrobe || null;
+    if (syncWardrobe) {
+      if (c.character === App.state?.character) {
+        random.checked = !random.disabled && !!App.state.random_costume;
+      } else if (savedWardrobe) {
+        random.checked = !random.disabled && !!savedWardrobe.random_costume;
+      } else {
+        random.checked = false;
+      }
+    }
     if (random.disabled) random.checked = false;
     $("costumeRow").classList.remove("hidden");
     $("costumeCount").textContent = outfits.length ? `· ${outfits.length} 套` : "";
     const picker = $("setupCostume");
     picker.replaceChildren(...outfits.map(({id, name}, i) => new Option(i ? name : `默认 · ${name}`, id)));
     if (!outfits.length) picker.add(new Option("小凛 · 示例立绘", ""));
-    if (c.character === App.state?.character) picker.value = App.state.costume;
+    if (c.character === App.state?.character && App.state.costume) {
+      picker.value = App.state.costume;
+    } else if (savedWardrobe?.costume && outfits.some((o) => o.id === savedWardrobe.costume)) {
+      picker.value = savedWardrobe.costume;
+    }
     App.webActor?.menu(c.character);
     picker.disabled = random.checked;
+
+    const sigW = (c.signature_openings_white || []).map((o) => `${o.eco} ${o.name_zh}`).join(" / ");
+    const sigB = (c.signature_openings_black || []).map((o) => `${o.eco} ${o.name_zh}`).join(" / ");
+    const sigText = [sigW ? `执白 ${sigW}` : "", sigB ? `执黑 ${sigB}` : ""].filter(Boolean).join(" · ");
+    const rec = c.record || {};
+    const accPart = rec.best_accuracy != null ? ` · 最高准确度 <b>${rec.best_accuracy}%</b>` : "";
+    const favPart = rec.favorite_opening ? ` · 常下 <b>${escapeHtml(rec.favorite_opening)}</b>` : "";
+    const recordSummary = rec.games > 0
+      ? `<span>🏆 交手 <b>${rec.games}</b> 局（<b>${rec.wins}</b>胜 <b>${rec.draws}</b>和 <b>${rec.losses}</b>负）${accPart}${favPart}</span>`
+      : `<span>🏆 交手记录 <b>尚未完赛</b></span>`;
+    const relSummary = `<span>💖 好感 <b>${rec.affection ?? 50}</b>（${escapeHtml(rec.affection_label || "普通")}）</span>`;
+
     $("selectedPersonaDetail").innerHTML = `
       <div class="persona-head">
         <span class="persona-name">${escapeHtml(c.display_name)}</span>
@@ -2465,6 +2649,11 @@
         <span>🎲 弃子冒险 <b>${Math.round(c.risk_appetite * 100)}%</b></span>
         <span>🏰 局面控制 <b>${Math.round(c.positional_weight * 100)}%</b></span>
       </div>
+      <div class="persona-extra-meta">
+        ${sigText ? `<span>📖 拿手开局 <b>${escapeHtml(sigText)}</b></span>` : ""}
+        ${recordSummary}
+        ${relSummary}
+      </div>
     `;
   }
 
@@ -2473,6 +2662,14 @@
     if (localModel) body.costume = "";
     interruptTurn();
     const res = await apiPost("/api/game/new", body);
+    const catEntry = App.catalogChars.find((x) => x.character === res.state.character);
+    if (catEntry && !localModel) {
+      catEntry.record = catEntry.record || {};
+      catEntry.record.wardrobe = {
+        costume: res.state.random_costume ? "" : (res.state.costume || ""),
+        random_costume: !!res.state.random_costume,
+      };
+    }
     App.webActor?.commit(res.state.character, localModel);
     galCancelTypewrite();
     galResetSubtitle();
@@ -2915,6 +3112,29 @@
       b.onclick = () => sendChatToGirl(b.dataset.msg);
     });
 
+    const actorCanvas = $("webActor");
+    if (actorCanvas) {
+      actorCanvas.addEventListener("click", () => {
+        if (!App.state || App.busy || App.currentAudio || App.voiceRequest) return;
+        const stageEl = $("webStage");
+        if (!stageEl || stageEl.dataset.state !== "ready" || stageEl.dataset.speaking === "true") return;
+        const now = performance.now();
+        if (now - (App.lastActorTapAt || 0) < 1600) return;
+        App.lastActorTapAt = now;
+        const moodLabel = App.state.table_mood?.label || "";
+        const moodRest = App.state.table_mood?.rest || "";
+        const pool = ["自信", "从容", "欣喜", "振奋"].includes(moodLabel)
+          ? ["wink", "kime", "smile"]
+          : moodRest === "serious"
+          ? ["serious", "thinking", "nod"]
+          : moodRest === "sad"
+          ? ["shy", "sad", "smile"]
+          : ["smile", "wink", "wave", "nod"];
+        const tag = pool[App.actorTapStep++ % pool.length];
+        App.webActor?.react(tag, { delay: 1850 });
+      });
+    }
+
     $("btnOpenNewGameModal").onclick = openNewGameModal;
     $("setupRandomCostume").onchange = (e) => {
       $("setupCostume").disabled = e.target.checked;
@@ -2932,6 +3152,7 @@
         custom_elo: eloVal === "persona" ? null : parseInt(eloVal, 10),
         time_control: $("setupTimeControl").value,
         commentary_mode: $("setupCommentaryMode").value,
+        opening_coach: !!$("setupOpeningCoach")?.checked,
       };
       $("newGameModal").classList.add("hidden");
       withButton(btn, null, async () => {
@@ -3019,6 +3240,7 @@
         custom_elo: App.state.custom_elo,
         time_control: App.state.time_control,
         commentary_mode: App.state.commentary_mode,
+        opening_coach: !!App.state.opening_coach,
       });
     } catch (err) {
       toast("开局失败：" + err.message, "error");

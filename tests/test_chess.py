@@ -817,3 +817,130 @@ class BandoriChessTestSuite(unittest.TestCase):
         self.assertEqual(draw_flag["outcome"]["winner"], "draw")
         self.assertEqual(draw_flag["outcome"]["result"], "1/2-1/2")
         self.assertEqual(draw_flag["outcome"]["reason"], "timeout_insufficient")
+
+    def test_31_cross_match_memory_and_character_head_to_head_stats(self):
+        # Play at least 2 plies and resign so a finished match is archived for self.player
+        self._post("/api/game/new", {"character": self.player, "user_color": "white", "commentary_mode": "quiet"})
+        self._post("/api/game/move", {"from": "e2", "to": "e4"})
+        self._post("/api/game/resign")
+
+        chars = {c["character"]: c for c in self._get("/api/characters")["characters"]}
+        entry = chars[self.player]
+        self.assertTrue(entry["signature_openings_white"])
+        self.assertTrue(entry["signature_openings_black"])
+        self.assertGreaterEqual(entry["record"]["games"], 1)
+        self.assertGreaterEqual(entry["record"]["losses"], 1)
+
+        # Next game offline greeting recalls previous encounters without polluting board numbers
+        self._post("/api/game/new", {"character": self.player, "user_color": "white", "commentary_mode": "smart"})
+        greet = self._post("/api/game/commentary")["message"]
+        self.assertIn("盘", greet["text"])
+
+        # LLM system prompt injects 【跨局交手记忆】
+        self._post("/api/llm/settings", {"llm_api_url": "http://127.0.0.1:1", "llm_model_id": "mock"})
+        try:
+            with patch.object(self.app.bridge, "_call_llm_sync", return_value=("多多指教！<ja>よろしくね！</ja>[smile]", "stop")) as call:
+                self._post("/api/game/chat", {"text": "还记得我们下过几局吗？"})
+                sys_prompt = call.call_args.kwargs["messages"][0]["content"]
+                self.assertIn("【跨局交手记忆】", sys_prompt)
+        finally:
+            self._post("/api/llm/settings", {"llm_api_url": ""})
+
+    def test_32_opening_coach_guides_repertoire_and_flags_deviation(self):
+        st0 = self._post("/api/game/new", {
+            "character": self.player,
+            "user_color": "white",
+            "commentary_mode": "smart",
+            "opening_coach": True,
+        })["state"]
+        self.assertTrue(st0["opening_coach"])
+        self._post("/api/game/commentary")
+
+        # 1. e4 stays in book, AI replies from opening repertoire
+        st1 = self._post("/api/game/move", {"from": "e2", "to": "e4"})["state"]
+        self.assertNotIn("opening_tip", st1["moves"][0])
+        self._post("/api/game/commentary")
+
+        # 2. a4 leaves the main theoretical book lines -> opening coach gently suggests book moves
+        st2 = self._post("/api/game/move", {"from": "a2", "to": "a4"})["state"]
+        self.assertIn("opening_tip", st2["moves"][2])
+        tip_msg = self._post("/api/game/commentary")["message"]
+        self.assertTrue(tip_msg and ("谱着" in tip_msg["text"] or "主变" in tip_msg["text"]))
+
+    def test_33_drill_next_chains_unsolved_mistakes_and_takeback_resets_attempt(self):
+        # Mark any prior mistakes solved, then archive two deterministic blunders (works identically
+        # under Stockfish and PurePythonFallbackEvaluator in clean CI environments).
+        for m in self._get("/api/archive")["mistakes"]:
+            if not m.get("solved"):
+                self.app.bridge.relationships.mark_mistake_solved(m["match_key"], m["ply"], m["best_move_san"])
+
+        self._post("/api/game/new", {"character": self.player, "user_color": "white", "commentary_mode": "quiet"})
+        for pgn in (
+            "1. f3 e5 2. g4 Qh4#",
+            "1. e4 e5 2. Qh5 Nc6 3. Qxh7 Rxh7",
+        ):
+            self._post("/api/game/import_pgn", {"pgn": pgn})
+            self._post("/api/game/review")
+
+        unsolved = [m for m in self._get("/api/archive")["mistakes"] if not m.get("solved")]
+        self.assertGreaterEqual(len(unsolved), 2)
+
+        # Start first unsolved mistake via drill_next
+        step1 = self._post("/api/archive/drill_next", {})
+        self.assertFalse(step1["done"])
+        self.assertEqual(step1["remaining_unsolved"], len(unsolved))
+        first_drill = step1["state"]["drill"]
+        first_id = (first_drill["match_key"], first_drill["ply"])
+
+        # Repeat the original blunder on purpose, then verify takeback restores drill.status == "active"
+        bad_move = {"from": "h5", "to": "h7"} if first_drill["original_san"] == "Qxh7" else (
+            {"from": "g2", "to": "g4"} if first_drill["original_san"] == "g4" else {"from": "f2", "to": "f3"}
+        )
+        missed = self._post("/api/game/move", bad_move)["state"]
+        self.assertEqual(missed["drill"]["status"], "missed")
+        rewound = self._post("/api/game/takeback")["state"]
+        self.assertEqual(rewound["drill"]["status"], "active")
+
+        # Skip to the OTHER unsolved mistake via drill_next
+        step2 = self._post("/api/archive/drill_next", {
+            "exclude_match_key": first_id[0],
+            "exclude_ply": first_id[1],
+        })
+        self.assertFalse(step2["done"])
+        second_id = (step2["state"]["drill"]["match_key"], step2["state"]["drill"]["ply"])
+        self.assertNotEqual(second_id, first_id)
+
+        # Solve all unsolved mistakes, then verify drill_next reports done=True
+        for target in unsolved:
+            dr = self._post("/api/archive/drill", {"match_key": target["match_key"], "ply": target["ply"]})["state"]
+            best = dr["drill"]["best_move_uci"]
+            res = self._post("/api/game/move", {
+                "from": best[:2],
+                "to": best[2:4],
+                "promotion": best[4:] if len(best) > 4 else "",
+            })["state"]
+            self.assertEqual(res["drill"]["status"], "solved")
+
+        done_res = self._post("/api/archive/drill_next", {})
+        self.assertTrue(done_res["done"])
+        self.assertEqual(done_res["remaining_unsolved"], 0)
+
+    def test_34_per_character_wardrobe_preference_persists_in_db(self):
+        cfg_file = self.app.bridge.config_path
+        before_bytes = cfg_file.read_bytes() if cfg_file.is_file() else None
+        outfits = self.app.web_models.outfits.get("soyo", [])
+        chosen = outfits[1]["id"] if len(outfits) >= 2 else ""
+
+        self._post("/api/game/new", {
+            "character": self.player,
+            "costume": chosen if self.player == "soyo" else "",
+            "random_costume": False,
+        })
+        chars = {c["character"]: c for c in self._get("/api/characters")["characters"]}
+        wardrobe = chars[self.player]["record"].get("wardrobe")
+        self.assertIsNotNone(wardrobe)
+        self.assertFalse(wardrobe["random_costume"])
+        if self.player == "soyo" and chosen:
+            self.assertEqual(wardrobe["costume"], chosen)
+        after_bytes = cfg_file.read_bytes() if cfg_file.is_file() else None
+        self.assertEqual(before_bytes, after_bytes, "Wardrobe prefs live in chess.db, never touching config.json")

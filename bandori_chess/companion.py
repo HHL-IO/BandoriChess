@@ -119,6 +119,10 @@ class Companion:
     def get_relationship_snapshot(self, character):
         return self.relationships.snapshot(self.load_config().get("user_name", ""), character)
 
+    def get_character_summaries_public(self) -> dict[str, dict]:
+        user_key = str(self.load_config().get("user_name", "") or "")
+        return self.relationships.all_character_summaries(user_key)
+
     def get_llm_settings_public(self) -> dict[str, Any]:
         cfg = self.load_config()
         api_url = str(cfg.get("llm_api_url", "") or "").strip()
@@ -390,6 +394,7 @@ class Companion:
                 persona,
                 fallback_event_key,
                 board_context,
+                user_key=user_key,
                 user_chat_text=user_chat_text,
             )
         else:
@@ -485,6 +490,25 @@ class Companion:
         rel = self.relationships.snapshot(user_key, character)
         rel_context = (f"对手称呼：{user_key or '棋友'}。好感度 {rel['affection']}/100，信任 {rel['trust']}/100，"
                        f"熟悉度 {rel['familiarity']}/100，心情：{rel['mood_label']}。自然调整语气，不要念数值。")
+        mem = self.relationships.character_memory(
+            user_key, character, exclude_match_key=str(board_ctx.get("match_key") or "")
+        )
+        memory_context = ""
+        if mem["games"] > 0:
+            last = mem.get("last_match") or {}
+            last_label = {
+                "user_win": "用户获胜",
+                "ai_win": "你（少女）获胜",
+                "draw": "双方弈和",
+            }.get(last.get("outcome", ""), "完赛")
+            acc_note = f"，用户历史最高准确度 {mem['best_accuracy']}%" if mem.get("best_accuracy") is not None else ""
+            fav_note = f"，常交手的开局为「{mem['favorite_opening']}」" if mem.get("favorite_opening") else ""
+            memory_context = (
+                f"【跨局交手记忆】你们此前已完成 {mem['games']} 盘对局（用户 {mem['wins']} 胜 {mem['draws']} 和 {mem['losses']} 负"
+                f"{acc_note}{fav_note}）。最近一盘（{last.get('opening_name', '标准开局')}）结局：{last_label}"
+                f"{'（' + last['reason_zh'] + '）' if last.get('reason_zh') else ''}。"
+                "仅在开局招呼、日常闲聊或终局感慨时自然带出熟人默契或复仇/连胜印象；点评当前盘面与赛后复盘时严禁混入旧对局的手数与准确度数字。"
+            )
 
         chess_block = (
             "【当前场景：你正在与用户面对面下国际象棋（Chess）】\n"
@@ -518,6 +542,8 @@ class Companion:
         parts = [base_persona, datetime.now().strftime("当前时间：%Y-%m-%d %H:%M")]
         if rel_context:
             parts.append(rel_context)
+        if memory_context:
+            parts.append(memory_context)
         if board_ctx.get("mood_prompt"):
             parts.append(board_ctx["mood_prompt"])
         parts.append(chess_block)
@@ -530,6 +556,7 @@ class Companion:
         event_key: str,
         board_ctx: dict[str, Any],
         *,
+        user_key: str = "",
         user_chat_text: str = "",
     ) -> tuple[str, str]:
         raw_line, action = self.catalog.pick_offline_line(character, event_key)
@@ -560,7 +587,28 @@ class Companion:
                 if last_ai_move.get("san"):
                     extra = f"（顺便一提，我刚刚走了 {last_ai_move['san']}，轮到你出招咯～）"
         else:
-            if event_key == "drill_solved":
+            mem = (
+                self.relationships.character_memory(
+                    user_key, character, exclude_match_key=str(board_ctx.get("match_key") or "")
+                )
+                if event_key in ("greeting", "user_win")
+                else None
+            )
+            if event_key == "opening_coach":
+                tip = str(board_ctx.get("opening_tip") or "")
+                clean_base = tip or "刚才这一步离开了我常下的主变谱着哦，不过这样自由发挥也很有意思！"
+                action = "thinking"
+            elif event_key == "greeting" and mem and mem["games"] > 0:
+                last_out = (mem.get("last_match") or {}).get("outcome")
+                if last_out == "user_win":
+                    extra = f"（上一盘被你赢走了，今天这第 {mem['games'] + 1} 局我可要认真扳回一城！）"
+                elif mem.get("streak", 0) <= -2:
+                    extra = f"（前几盘都是我占上风，这第 {mem['games'] + 1} 盘看看你能不能抓住我的破绽吧～）"
+                else:
+                    extra = f"（这已经是我们的第 {mem['games'] + 1} 盘较量啦，多多指教！）"
+            elif event_key == "user_win" and mem and mem["wins"] == 0 and mem["losses"] >= 1:
+                extra = "（这也是你第一次在棋盘上战胜我呢，真的进步超快！）"
+            elif event_key == "drill_solved":
                 u_san = last_user_move.get("san", "")
                 raw_line, action = self.catalog.pick_offline_line(character, "great_user")
                 clean_base = clean_display_reply(raw_line)
