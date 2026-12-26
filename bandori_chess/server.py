@@ -6,7 +6,7 @@ from collections import OrderedDict
 import hashlib
 import io
 import wave
-from bandori_chess.local_voice import LocalVoice, Superseded, on_battery
+from bandori_chess.local_voice import LocalVoice, Superseded
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -190,6 +190,20 @@ class BandoriChessApp:
         except BaseException:
             self.close()
             raise
+
+    def warmup_voice(self, *, on_status=None) -> bool:
+        voice_cfg = self.bridge.get_voice_settings_public()
+        if voice_cfg["provider"] != "local" or not voice_cfg["enabled"] or not voice_cfg["local_installed"]:
+            return False
+        character = self.session.character
+        try:
+            _, reference, transcript = self.tts_cloner._find_ref_audio(character)
+        except Exception:
+            reference, transcript = None, ""
+        if on_status:
+            on_status("正在加载本地 Qwen3-TTS 模型到显卡，请稍候…")
+        self.local_voice.warmup(reference=reference, transcript=transcript, language=voice_cfg["language"])
+        return True
 
     def close(self):
         self.web_models.close()
@@ -414,6 +428,7 @@ def create_http_server(
                     return
 
                 if path == "/api/game/move":
+                    app.local_voice.cancel()
                     state = app.session.play_user_move(
                         from_sq=str(body.get("from") or ""),
                         to_sq=str(body.get("to") or ""),
@@ -539,9 +554,6 @@ def create_http_server(
                     if path == "/api/voice/prewarm":
                         ready = False if local else app.tts_cloner.prewarm_voice(character)
                         self._send_json({"ok": True, "ready": ready})
-                        return
-                    if local and on_battery():
-                        self._send_json({'error': '请接通电源后再使用本地语音'}, HTTPStatus.SERVICE_UNAVAILABLE)
                         return
                     language = voice_cfg['language']
                     if path == "/api/voice/sample":

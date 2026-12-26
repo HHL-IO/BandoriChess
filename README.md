@@ -4,16 +4,16 @@
 
 <br />
 
-[![Python 3.13+](https://img.shields.io/badge/Python-3.13%2B-3776AB?style=flat-square&logo=python&logoColor=white)](#🚀-快速开始)
-[![WebGL2 Live2D](https://img.shields.io/badge/Stage-WebGL2%20Cubism%20.moc3-9684ed?style=flat-square)](#✨-核心特性)
-[![Chess Engine](https://img.shields.io/badge/Engine-Stockfish%20UCI%20%2B%20Fallback-7cb556?style=flat-square)](#✨-核心特性)
-[![Zero Bloat](https://img.shields.io/badge/Backend-Zero%20Web%20Framework-f6b94b?style=flat-square)](#🎬-演出与并发架构)
+[![Python 3.13+](https://img.shields.io/badge/Python-3.13%2B-3776AB?style=flat-square&logo=python&logoColor=white)](#-快速开始)
+[![WebGL2 Live2D](https://img.shields.io/badge/Stage-WebGL2%20Cubism%20.moc3-9684ed?style=flat-square)](#-核心特性)
+[![Chess Engine](https://img.shields.io/badge/Engine-Stockfish%20UCI%20%2B%20Fallback-7cb556?style=flat-square)](#-核心特性)
+[![Zero Bloat](https://img.shields.io/badge/Backend-Zero%20Web%20Framework-f6b94b?style=flat-square)](#-演出与并发架构)
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg?style=flat-square)](LICENSE)
 [![CI](https://github.com/HHL-IO/BandoriChess/actions/workflows/ci.yml/badge.svg)](https://github.com/HHL-IO/BandoriChess/actions/workflows/ci.yml)
 
 **在浏览器中与会观察棋盘、随局势变换神情、按音频实时对口型的 Live2D 棋手对弈**
 
-[✨ 核心特性](#✨-核心特性) · [🖼️ 界面预览](#🖼️-界面预览) · [🚀 快速开始](#🚀-快速开始) · [🎬 演出与并发架构](#🎬-演出与并发架构) · [📦 本地资源约定](#📦-本地资源约定) · [⚖️ 许可与免责声明](#⚖️-许可与免责声明)
+[✨ 核心特性](#-核心特性) · [🖼️ 界面预览](#-界面预览) · [🚀 快速开始](#-快速开始) · [🎬 演出与并发架构](#-演出与并发架构) · [📦 本地资源约定](#-本地资源约定) · [⚖️ 许可与免责声明](#-许可与免责声明)
 
 </div>
 
@@ -69,8 +69,9 @@ Windows 下配置好 `.venv` 后，日常直接双击 [`start.bat`](start.bat) �
 
 ### 2. 可选增强配置
 
-- **接入 Stockfish 强引擎**：未安装外部引擎时使用内置 Python 简易引擎；将 Stockfish 可执行文件放到 `private/vendor/stockfish/stockfish.exe`，或设置环境变量 `BANDORI_CHESS_STOCKFISH` 指向可执行文件，即可解锁高水平棋风模拟与深度复盘。
+- **接入 Stockfish 强引擎（GPL-3.0）**：未安装外部引擎时使用内置 Python 简易引擎；从 [Stockfish 官网](https://stockfishchess.org/download/) 或 [GitHub Releases](https://github.com/official-stockfish/Stockfish/releases) 下载可执行文件放到 `private/vendor/stockfish/stockfish.exe`（或设置环境变量 `BANDORI_CHESS_STOCKFISH` 指向可执行文件），即可解锁高水平棋风模拟与深度复盘。
 - **配置大模型与语音**：未配置大模型时自动使用角色内置离线台词；点击页面右上角 **「🔑 AI 配置」** 可接入兼容接口自定义台词生成，点击 **「🔊 声音」** 可调整落子音效、中/日语配音及云端/本地语音后端。
+- **可选本地 Qwen3-TTS 0.6B 语音权重（Apache-2.0）**：如需离线语音合成，请从官方源 [Qwen3-TTS-12Hz-0.6B-Base · Hugging Face](https://huggingface.co/Qwen/Qwen3-TTS-12Hz-0.6B-Base) 或 [ModelScope 魔搭（国内推荐）](https://modelscope.cn/models/Qwen/Qwen3-TTS-12Hz-0.6B-Base) 自行下载权重，放到 `private/Qwen3-TTS-12Hz-0.6B-Base/`（本仓库不托管大体积模型权重）。
 
 > [!TIP]
 > **对局操作小贴士**
@@ -84,11 +85,11 @@ Windows 下配置好 `.venv` 后，日常直接双击 [`start.bat`](start.bat) �
 
 ```mermaid
 flowchart LR
-    Move["♟️ 玩家落子 / 引擎回招"] --> Session["ChessGameSession<br/>更新 _revision 与着法评级"]
-    Session --> Mood["TableMood 状态机<br/>按棋风计算警觉/欣喜/关切与余韵"]
-    Session -.->|"异步并行 · 不阻塞走棋"| LLM["Companion 大模型 / 离线台本<br/>中文台词 + &lt;ja&gt;日文&lt;/ja&gt; + [双动作]"]
-    LLM --> Voice["语音合成层<br/>云端克隆 MP3 / 本地 Qwen3-TTS WAV"]
-    Mood --> Stage["🖥️ 浏览器 WebGL2 舞台 (60Hz)<br/>视线切换 · 停顿处双动作过渡 · 25Hz 音频口型"]
+    Move["玩家落子 / 引擎回招"] --> Session["ChessGameSession<br>更新 _revision 与着法评级"]
+    Session --> Mood["TableMood 状态机<br>按棋风计算警觉、欣喜、关切与余韵"]
+    Session -.->|异步并行 · 不阻塞走棋| LLM["Companion 大模型 / 离线台本<br>中文台词 + 日文配音 + 双动作标签"]
+    LLM --> Voice["语音合成层<br>云端克隆 MP3 / 本地 Qwen3-TTS WAV"]
+    Mood --> Stage["浏览器 WebGL2 舞台 60Hz<br>视线切换 · 停顿处双动作过渡 · 25Hz 口型"]
     Voice --> Stage
 ```
 
@@ -119,7 +120,7 @@ BandoriChess/
 │   ├── build.mjs               # WebGL2 Cubism 运行库构建脚本
 │   └── public/                 # 编译产物 runtime.js、第三方声明与原创模型「小凛 (lin)」
 ├── tools/                      # 头像截图生成、自动化浏览器冒烟与白名单源码打包
-└── tests/                      # 38 项全链路离线回归测试
+└── tests/                      # 39 项全链路离线回归测试
 ```
 
 </details>
@@ -137,8 +138,22 @@ BandoriChess/
 | `private/characters/<角色>/` | 可选角色人设文档（`soul.md`、`profile.md`），供大模型生成贴合性格的棋评与闲聊。 |
 | `private/portraits/<角色>.png` | 可选选人界面缩略头像；可使用 [`tools/portraits.py`](tools/portraits.py) 调用本地浏览器自动渲染生成。 |
 | `private/audio_reference/` | 放置 `<角色>.mp3` 与同目录 `dialog.json`（角色 ID 到参考台本的映射），用于语音克隆参考。启用云端语音预热时会将参考音频与文本提交至你配置的语音服务。 |
-| `private/Qwen3-TTS-12Hz-0.6B-Base/` | **可选本地离线语音（实验特性）**：放置模型权重，并在 `.runtime/qwen-env` 配置含 CUDA 与 `qwen_tts` 的独立 Python 环境后，可在「声音设置」切换至本地合成（Windows 笔记本需接通电源）。推理在独立子进程内运行：首次合成才加载模型，新请求/新对局会立即取消在途旧句，同句复读命中 `.runtime/tts_cache` 本地缓存，切回云端后子进程退出并释放显存。 |
+| `private/vendor/stockfish/stockfish.exe` | **可选强引擎（GPL-3.0）**：从 [Stockfish 官网](https://stockfishchess.org/download/) 或 [GitHub Releases](https://github.com/official-stockfish/Stockfish/releases) 获取，用于解锁高水平棋风模拟与确定性深度复盘（也可通过环境变量 `BANDORI_CHESS_STOCKFISH` 指定路径）。 |
+| `private/Qwen3-TTS-12Hz-0.6B-Base/` | **可选本地离线语音（Apache-2.0，实验特性）**：从官方源 [Hugging Face](https://huggingface.co/Qwen/Qwen3-TTS-12Hz-0.6B-Base) 或 [ModelScope 魔搭](https://modelscope.cn/models/Qwen/Qwen3-TTS-12Hz-0.6B-Base) 下载模型权重，并在 `.runtime/qwen-env` 配置含 CUDA 与 `qwen_tts` 的独立 Python 环境后，可在「声音设置」切换至本地合成。启动时自动预加载模型并在独立子进程内运行，新请求/新对局会立即取消在途旧句，同句复读命中 `.runtime/tts_cache` 本地缓存，切回云端后子进程退出并释放显存。 |
 | `private/config.json` & `.runtime/` | `private/config.json` 保存本机设置与 API 密钥；`.runtime/chess.db` 保存关系进度与历史对局/错题；`.runtime/active_game.json` 保存当前对局以便重启续盘；其余运行缓存均可自动重建。 |
+
+<details>
+<summary><b>⬇️ 一键从官方源下载 Qwen3-TTS 0.6B 权重命令</b></summary>
+
+```powershell
+# 国内推荐：ModelScope（魔搭）
+modelscope download --model Qwen/Qwen3-TTS-12Hz-0.6B-Base --local_dir private/Qwen3-TTS-12Hz-0.6B-Base
+
+# 海外推荐：Hugging Face
+huggingface-cli download Qwen/Qwen3-TTS-12Hz-0.6B-Base --local-dir private/Qwen3-TTS-12Hz-0.6B-Base
+```
+
+</details>
 
 ---
 
@@ -150,7 +165,7 @@ BandoriChess/
 .\.venv\Scripts\python.exe -B -m unittest discover -s tests -v
 ```
 
-当前共 **38 项**离线回归测试，覆盖对局/复盘（含实时进度与换局即刻取消）/走子引擎搜索去重/开局陪练/语音抢占/续盘/跨局交手记忆/每角色衣柜记忆/错题连续闯关持久化/棋钟超时（含 FIDE 子力不足判和），以及 `HTTP/1.1` 长连接、LLM 连接池、模型与静态资源 ETag、配置与人设签名缓存、云端与本地语音缓存治理等。
+当前共 **39 项**离线回归测试，覆盖对局/复盘（含实时进度与换局即刻取消）/走子引擎搜索去重/开局陪练/语音抢占/续盘/跨局交手记忆/每角色衣柜记忆/错题连续闯关持久化/棋钟超时（含 FIDE 子力不足判和），以及 `HTTP/1.1` 长连接、LLM 连接池、模型与静态资源 ETag、配置与人设签名缓存、云端与本地语音缓存治理等。
 
 完整浏览器冒烟测试 `python -B tools/web_smoke.py` 需要本机 Chrome、Playwright、Stockfish 及本地棋手素材（默认使用离线台词与本地参考音频；传入 `--cloud` 会真实调用已配置的付费云端服务）。
 

@@ -1751,9 +1751,6 @@
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
       });
-      if (resp.status === 503 && App.voice.provider === "local") {
-        throw new Error("请接通电源后再使用本地语音");
-      }
       if (!resp.ok) throw new Error(`语音服务暂不可用 (${resp.status})`);
       const blob = await resp.blob();
       if (trace) {
@@ -2732,7 +2729,7 @@
     if (App.voice.provider && App.voice.provider !== v.provider) stopCurrentAudio();
     App.voice = {
       provider: v.provider || 'cloud', model: v.model,
-      installed: v.local_installed, battery: v.battery,
+      installed: v.local_installed,
       enabled: !!v.enabled,
       volume: Number(v.volume ?? 0.9),
       speed: Number(v.speed ?? 1.0),
@@ -2784,7 +2781,7 @@
     const hint = $("voiceKeyHint");
     if (hint) {
       hint.textContent = v.provider === 'local'
-        ? !v.installed ? '本地模型或运行环境尚未安装。' : v.battery ? '请接通电源后再试听本地语音。' : '首次合成时加载本地模型。'
+        ? !v.installed ? '本地模型或运行环境尚未安装。' : '启动时自动预加载本地模型到显卡，就绪后即可离线配音。'
         : v.available
         ? `语音由硅基流动 ${v.model || "CosyVoice2"} 克隆当前少女的声优生成。`
         : "还没有填写硅基流动 API Key，所以角色语音不可用；落子音效不受影响。在「AI 配置」里填 Key 后即可试听。";
@@ -3306,10 +3303,12 @@
       if (stage) ro.observe(stage);
     }
     $("btnRunReview").classList.add("review-cta");
-    refreshLlmStatusBadge();
 
     try {
-      const { state, web_outfits } = await apiGet("/api/state");
+      const [, { state, web_outfits }] = await Promise.all([
+        refreshLlmStatusBadge(),
+        apiGet("/api/state"),
+      ]);
       try {
         const { createActor } = await import("./web_actor.js");
         App.webActor = createActor(toast, web_outfits);

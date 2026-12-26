@@ -237,7 +237,7 @@ class Companion:
 
     def get_voice_settings_public(self, cfg: ConfigManager | None = None) -> dict[str, Any]:
         cfg = cfg or self.load_config()
-        from .local_voice import installed, on_battery
+        from .local_voice import installed
         local = cfg.get('chess_voice_provider') == 'local'
         sf_key = str(cfg.get("siliconflow_tts_api_key", "") or "").strip()
         lang = str(cfg.get("chess_voice_language", "Japanese") or "Japanese").strip()
@@ -261,7 +261,6 @@ class Companion:
             "sfx_volume": round(max(0.0, min(1.0, sfx)), 2),
             "provider": "local" if local else "cloud",
             "local_installed": installed(),
-            "battery": on_battery(),
             "available": installed() if local else bool(sf_key),
             "model": str(cfg.get("siliconflow_tts_model", "FunAudioLLM/CosyVoice2-0.5B") or "FunAudioLLM/CosyVoice2-0.5B"),
             "llm_disable_thinking": bool(cfg.get("chess_llm_disable_thinking", True)),
@@ -496,8 +495,15 @@ class Companion:
         base_persona = f"你是{persona.display_name}（{persona.band_name}）。保持本人的语气，用中文与对手交谈。\n"
         base_persona += self.catalog.lore(character)
         rel = self.relationships.snapshot(user_key, character)
-        rel_context = (f"对手称呼：{user_key or '棋友'}。好感度 {rel['affection']}/100，信任 {rel['trust']}/100，"
-                       f"熟悉度 {rel['familiarity']}/100，心情：{rel['mood_label']}。自然调整语气，不要念数值。")
+        clean_name = str(user_key or "").strip()
+        if not clean_name or clean_name == "棋友":
+            address_note = "对话时直接用“你”称呼对方，不要使用“棋友”“玩家”“对手”等生硬称呼。"
+        else:
+            address_note = f"对手称呼：{clean_name}（平时也可以自然地直接用“你”称呼，不要叫“棋友”）。"
+        rel_context = (
+            f"{address_note}好感度 {rel['affection']}/100，信任 {rel['trust']}/100，"
+            f"熟悉度 {rel['familiarity']}/100，心情：{rel['mood_label']}。自然调整语气，不要念数值。"
+        )
         mem = self.relationships.character_memory(
             user_key, character, exclude_match_key=str(board_ctx.get("match_key") or "")
         )
@@ -531,7 +537,7 @@ class Companion:
             f"- 引擎参考最佳候选与后续主变：{board_ctx.get('best_line_hint', '无')}\n\n"
             "【对弈互动与台词准则】\n"
             "1. 你能实时看清整张棋盘！回复必须紧密结合当前棋局变化、双方刚走的棋（包括妙手、好棋、失误、大漏着、吃子、将军、胜负局势）以及你的角色性格、口癖和与用户的好感度关系。\n"
-            "2. 说话自然生动、富有二次元少女陪伴感，控制在 1～3 句话（除非用户明确要求详细复盘讲解，详细讲解时也请用符合你性格的口吻控制在 3～5 句话内）。\n"
+            "2. 说话自然生动、富有二次元少女陪伴感，直接用“你”称呼对方（不要叫“棋友”“玩家”或“对手”），控制在 1～3 句话（除非用户明确要求详细复盘讲解，详细讲解时也请用符合你性格的口吻控制在 3～5 句话内）。\n"
             "3. 严禁像冷冰冰的机器引擎一样报“Stockfish评分+1.43”或“FEN字符串”；要把局势判断自然地转化为你自己的感受（例如压迫感、抓住破绽、称赞对方的弃子妙手、傲娇嘴硬、开心庆祝或认真指导）。\n"
             "4. 只在回复末尾写动作标签。通常用一个；语气有转折时用两个，依次表示开口和后半句的动作。"
             "可选 [thinking] 思考、[serious] 认真、[question] 疑惑、[denial] 摇头、[surprised] 惊讶、"

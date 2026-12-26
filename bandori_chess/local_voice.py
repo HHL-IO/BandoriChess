@@ -1,5 +1,4 @@
 """Private Qwen runtime. The web process never imports torch."""
-import ctypes
 import hashlib
 import json
 import os
@@ -18,13 +17,6 @@ PYTHON = ENV / 'Scripts/python.exe'
 def installed():
     return all(p.is_file() for p in (PYTHON, MODEL / 'model.safetensors',
                MODEL / 'speech_tokenizer/model.safetensors', ENV / 'Lib/site-packages/qwen_tts/__init__.py'))
-
-
-def on_battery():
-    if os.name != 'nt':
-        return False
-    status = (ctypes.c_ubyte * 12)()
-    return bool(ctypes.windll.kernel32.GetSystemPowerStatus(status) and status[0] == 0)
 
 
 class Superseded(RuntimeError):
@@ -78,10 +70,31 @@ class LocalVoice:
     def _stop(self):
         process, self.worker = self.worker, None
         if process:
-            process.kill()
-            process.wait()
-            process.stdin.close()
-            process.stdout.close()
+            if os.name == 'nt':
+                try:
+                    subprocess.run(
+                        ['taskkill', '/F', '/T', '/PID', str(process.pid)],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
+                        timeout=5,
+                    )
+                except Exception:
+                    pass
+            try:
+                process.kill()
+            except OSError:
+                pass
+            try:
+                process.wait(timeout=5)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+            for stream in (process.stdin, process.stdout):
+                if stream:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
 
     def _send_cancel(self, upto):
         if self.worker and self.worker.poll() is None:
@@ -103,13 +116,53 @@ class LocalVoice:
         if self.worker and self.worker.poll() is None:
             return self.worker
         self._stop()
-        self.worker = subprocess.Popen(
-            [str(PYTHON), '-I', '-B', '-u', __file__], cwd=ROOT,
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-            env=dict(os.environ, HF_HUB_OFFLINE='1', TRANSFORMERS_OFFLINE='1',
-                     HF_HOME=str(ROOT / '.runtime/qwen-cache')),
-            creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+        log_file = None
+        stderr_target = subprocess.DEVNULL
+        if self.cache_dir and self.cache_dir.parent.is_dir():
+            try:
+                log_file = open(self.cache_dir.parent / 'local_voice.log', 'wb')
+                stderr_target = log_file
+            except OSError:
+                log_file = None
+                stderr_target = subprocess.DEVNULL
+        try:
+            self.worker = subprocess.Popen(
+                [str(PYTHON), '-I', '-B', '-u', __file__], cwd=ROOT,
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr_target,
+                env=dict(os.environ, HF_HUB_OFFLINE='1', TRANSFORMERS_OFFLINE='1',
+                         HF_HOME=str(ROOT / '.runtime/qwen-cache')),
+                creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+        finally:
+            if log_file is not None:
+                log_file.close()
         return self.worker
+
+    def warmup(self, reference: Path | None = None, transcript: str = "",
+               language: str = "Japanese", *, timeout: int = 300) -> None:
+        if not installed():
+            raise ValueError('本地语音模型或运行环境尚未安装')
+        with self.lock:
+            with self.io_lock:
+                proc = self._ensure_worker()
+            timer = threading.Timer(timeout, proc.kill)
+            timer.start()
+            try:
+                ref_path = str(reference.resolve()) if reference else ''
+                lang = 'Chinese' if language == 'Chinese' else 'Japanese'
+                data = json.dumps(['warmup', ref_path, str(transcript or ''), lang])
+                with self.io_lock:
+                    proc.stdin.write(data.encode() + b'\n')
+                    proc.stdin.flush()
+                line = proc.stdout.readline(32)
+                if line != b'READY\n':
+                    raise ValueError
+            except (OSError, ValueError):
+                with self.io_lock:
+                    if self.worker is proc:
+                        self._stop()
+                raise RuntimeError('本地语音模型加载失败，请检查 CUDA 和显存') from None
+            finally:
+                timer.cancel()
 
     def _cache_path(self, text: str, language: str, reference: Path, transcript: str) -> Path | None:
         if not self.cache_dir:
@@ -140,11 +193,8 @@ class LocalVoice:
             with self.io_lock:
                 if job != self.seq:
                     raise Superseded('已有更新的台词')
-                if on_battery():
-                    self._stop()
-                    raise RuntimeError('请接通电源后再启用本地语音')
                 proc = self._ensure_worker()
-            timer = threading.Timer(180, proc.kill)
+            timer = threading.Timer(240, proc.kill)
             timer.start()
             try:
                 data = json.dumps(['speak', job, text, language, str(reference.resolve()), transcript])
@@ -318,13 +368,16 @@ def run():
     cancel = {'upto': 0}
 
     def read_stdin():
-        for line in sys.stdin.buffer:
-            msg = json.loads(line)
-            if msg[0] == 'cancel':
-                cancel['upto'] = max(cancel['upto'], int(msg[1]))
-            else:
-                jobs.put(msg)
-        jobs.put(None)
+        try:
+            for line in sys.stdin.buffer:
+                msg = json.loads(line)
+                if msg[0] == 'cancel':
+                    cancel['upto'] = max(cancel['upto'], int(msg[1]))
+                else:
+                    jobs.put(msg)
+        finally:
+            cancel['upto'] = 1 << 60
+            jobs.put(None)
 
     threading.Thread(target=read_stdin, daemon=True).start()
     model = Qwen3TTSModel.from_pretrained(str(MODEL), device_map='cuda:0',
@@ -334,7 +387,8 @@ def run():
 
     class Cancelled(StoppingCriteria):
         def __call__(self, input_ids, scores, **kwargs):
-            if current['job'] <= cancel['upto']:
+            job_id = current['job']
+            if (job_id > 0 and job_id <= cancel['upto']) or (job_id == 0 and cancel['upto'] >= (1 << 59)):
                 raise _Abort
             return torch.zeros((input_ids.shape[0],), dtype=torch.bool, device=input_ids.device)
 
@@ -347,9 +401,40 @@ def run():
 
     talker.generate = generate
     last_ref = None
+    prompt = None
     while (msg := jobs.get()) is not None:
+        if msg[0] == 'warmup':
+            _, path, transcript, language = msg
+            current['job'] = 0
+            talker.rope_deltas = None
+            t0 = time.monotonic()
+            try:
+                if path and transcript and Path(path).is_file():
+                    if last_ref != (path, transcript):
+                        samples, rate = sf.read(path, dtype='float32')
+                        if samples.ndim == 2:
+                            samples = samples.mean(axis=1)
+                        prompt = model.create_voice_clone_prompt(ref_audio=(samples, rate), ref_text=transcript)
+                        last_ref = (path, transcript)
+                    lang = 'Chinese' if language == 'Chinese' else 'Japanese'
+                    with torch.inference_mode():
+                        model.generate_voice_clone(
+                            text='嗯。' if lang == 'Chinese' else 'はい。',
+                            language=lang,
+                            voice_clone_prompt=prompt,
+                            max_new_tokens=4,
+                        )
+                print(f'[local_voice] warmup ready in {time.monotonic() - t0:.2f}s', file=sys.stderr, flush=True)
+            except Exception as exc:
+                print(f'[local_voice] warmup error {type(exc).__name__}: {exc}', file=sys.stderr, flush=True)
+            finally:
+                talker.rope_deltas = None
+            output.write(b'READY\n')
+            output.flush()
+            continue
         _, job, text, language, path, transcript = msg
         current['job'] = job
+        t0 = time.monotonic()
         try:
             if job <= cancel['upto']:
                 raise _Abort
@@ -361,15 +446,27 @@ def run():
                 last_ref = (path, transcript)
             if job <= cancel['upto']:
                 raise _Abort
+            talker.rope_deltas = None
+            max_tokens = min(480, max(96, len(text) * 5 + 60))
             with torch.inference_mode():
-                waves, rate = model.generate_voice_clone(text=text, language=language, voice_clone_prompt=prompt)
+                waves, rate = model.generate_voice_clone(
+                    text=text,
+                    language=language,
+                    voice_clone_prompt=prompt,
+                    max_new_tokens=max_tokens,
+                )
             if job <= cancel['upto']:
                 raise _Abort
         except _Abort:
             talker.rope_deltas = None
+            print(f'[local_voice] job={job} chars={len(text)} aborted time={time.monotonic() - t0:.2f}s', file=sys.stderr, flush=True)
             output.write(b'0\n')
             output.flush()
             continue
+        finally:
+            talker.rope_deltas = None
+        wav_dur = (len(waves[0]) / rate) if rate else 0.0
+        print(f'[local_voice] job={job} chars={len(text)} wav={wav_dur:.2f}s time={time.monotonic() - t0:.2f}s', file=sys.stderr, flush=True)
         buf = io.BytesIO()
         sf.write(buf, waves[0], rate, format='WAV', subtype='PCM_16')
         output.write(f'{buf.tell()}\n'.encode() + buf.getvalue())

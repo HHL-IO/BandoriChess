@@ -2,6 +2,7 @@
 import argparse
 import json
 from pathlib import Path
+import time
 from urllib.request import ProxyHandler, build_opener
 import webbrowser
 
@@ -12,6 +13,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--port", type=int, default=18484)
     parser.add_argument("--no-browser", action="store_true")
+    parser.add_argument("--no-warmup", action="store_true")
     options = parser.parse_args()
     url = f"http://127.0.0.1:{options.port}/"
     try:
@@ -27,6 +29,16 @@ def main():
 
     app = BandoriChessApp(Path(__file__).resolve().parent)
     try:
+        if not options.no_warmup:
+            t0 = time.monotonic()
+            try:
+                warmed = app.warmup_voice(
+                    on_status=lambda msg: print(f"[Local TTS] {msg}", flush=True)
+                )
+                if warmed:
+                    print(f"[Local TTS] 本地语音模型已就绪（耗时 {time.monotonic() - t0:.1f}s），正在打开页面…", flush=True)
+            except Exception as exc:
+                print(f"[Local TTS] 预加载失败：{exc}，将继续启动页面", flush=True)
         with create_http_server(app, port=options.port) as server:
             url = f"http://127.0.0.1:{server.server_port}/"
             print(f"Bandori Chess: {url}  |  {app.engine.engine_name}  |  Ctrl+C to quit", flush=True)

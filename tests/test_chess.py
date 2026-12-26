@@ -408,8 +408,6 @@ class BandoriChessTestSuite(unittest.TestCase):
         self.addCleanup(self._post, "/api/voice/settings", {"provider": "cloud"})
         with (
             patch.object(local_voice, "installed", return_value=True),
-            patch.object(local_voice, "on_battery", return_value=False),
-            patch("bandori_chess.server.on_battery", return_value=False),
             patch.object(self.app.local_voice, "_ensure_worker", side_effect=fake_ensure),
             patch.object(self.app.tts_cloner, "_find_ref_audio", return_value=("r", ref, "参考")),
             patch.object(self.app.tts_cloner, "synthesize", side_effect=AssertionError("cloud fallback forbidden")),
@@ -1065,3 +1063,85 @@ class BandoriChessTestSuite(unittest.TestCase):
         # new_game() itself makes at most 1 evaluate_position call; review stopped right after call #2!
         self.assertLessEqual(calls["n"], 4)
         self.assertFalse(self._get("/api/game/review_status")["progress"]["active"])
+
+    def test_39_local_voice_warmup_move_cancel_and_direct_addressing(self):
+        import subprocess
+        from bandori_chess import local_voice
+
+        # 1) warmup_voice() returns False in cloud mode
+        self._post("/api/voice/settings", {"provider": "cloud", "enabled": True})
+        self.assertFalse(self.app.warmup_voice())
+
+        # 2) warmup_voice() starts worker, sends warmup, gets READY, and keeps worker alive in local mode
+        worker_code = (
+            "import json, sys\n"
+            "out = sys.stdout.buffer\n"
+            "for line in sys.stdin.buffer:\n"
+            "    msg = json.loads(line)\n"
+            "    if msg[0] == 'warmup':\n"
+            "        out.write(b'READY\\n'); out.flush()\n"
+        )
+        spawned = []
+        ref = Path(tempfile.NamedTemporaryFile(dir=PROJECT_ROOT / ".runtime", delete=False).name)
+        self.addCleanup(ref.unlink, missing_ok=True)
+        ref.write_bytes(b"RIFF" + b"\x00" * 44)
+
+        def fake_ensure():
+            lv = self.app.local_voice
+            if lv.worker and lv.worker.poll() is None:
+                return lv.worker
+            lv._stop()
+            lv.worker = subprocess.Popen(
+                [sys.executable, "-I", "-B", "-u", "-c", worker_code],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            )
+            spawned.append(lv.worker)
+            return lv.worker
+
+        self._post("/api/voice/settings", {"provider": "local", "enabled": True, "language": "Japanese"})
+        self.addCleanup(self._post, "/api/voice/settings", {"provider": "cloud"})
+        statuses = []
+        with (
+            patch.object(local_voice, "installed", return_value=True),
+            patch.object(self.app.local_voice, "_ensure_worker", side_effect=fake_ensure),
+            patch.object(self.app.tts_cloner, "_find_ref_audio", return_value=("r", ref, "参考")),
+        ):
+            self.assertTrue(self.app.warmup_voice(on_status=statuses.append))
+        self.assertTrue(statuses)
+        self.assertEqual(len(spawned), 1)
+        self.assertIsNone(spawned[0].poll())
+        self.app.local_voice.close()
+
+        # 3) POST /api/game/move cancels any in-flight local TTS synthesis
+        self._post("/api/game/new", {"character": self.player, "user_color": "white", "commentary_mode": "quiet"})
+        with patch.object(self.app.local_voice, "cancel") as cancel_mock:
+            self._post("/api/game/move", {"from": "e2", "to": "e4"})
+        cancel_mock.assert_called_once()
+
+        # 4) System prompt addresses player as "你" instead of "棋友"
+        persona = self.app.catalog.get(self.player)
+        board_ctx = {
+            "effective_elo": persona.elo,
+            "ai_color_zh": "黑方",
+            "user_color_zh": "白方",
+            "opening_name": "标准开局",
+            "opening_eco": "A00",
+            "fen": "startpos",
+            "pgn_moves_short": "1. e4",
+            "material_summary": "子力均势",
+            "eval_text": "0.00",
+            "ai_win_pct": 50.0,
+            "advantage_summary": "势均力敌",
+            "best_line_hint": "无",
+        }
+        p_empty = self.app.bridge._build_chess_system_prompt(self.player, persona, "", board_ctx)
+        self.assertNotIn("对手称呼：棋友", p_empty)
+        self.assertIn("直接用“你”称呼对方", p_empty)
+
+        p_qiyou = self.app.bridge._build_chess_system_prompt(self.player, persona, "棋友", board_ctx)
+        self.assertNotIn("对手称呼：棋友", p_qiyou)
+        self.assertIn("直接用“你”称呼对方", p_qiyou)
+
+        p_custom = self.app.bridge._build_chess_system_prompt(self.player, persona, "小明", board_ctx)
+        self.assertIn("对手称呼：小明", p_custom)
+        self.assertIn("不要叫“棋友”", p_custom)
