@@ -5,13 +5,13 @@ PyInstaller EXE needs no extra GUI toolkit or image library.
 """
 from __future__ import annotations
 
-import threading
 from tkinter import messagebox, ttk
 from tkinter import (BooleanVar, Canvas, DoubleVar, Entry, Frame, Menu, StringVar,
                      Text, Toplevel)
 from typing import Any, Callable
 
 from client import theme
+from client.runner import AsyncRunner  # re-exported for backwards compatibility
 
 
 _mix = theme.mix
@@ -112,7 +112,7 @@ class Button(Canvas):
         height = theme.s(height)
         super().__init__(master, width=est, height=height, bg=master["bg"]
                          if "bg" in master.keys() else theme.BG,
-                         highlightthickness=0, bd=0)
+                         highlightthickness=0, bd=0, takefocus=1)
         self._text = text
         self._command = command
         self._variant = variant
@@ -122,6 +122,7 @@ class Button(Canvas):
         self._state = state
         self._hover = False
         self._pressed = False
+        self._focused = False
         self._item = None
         self._label = None
         self.bind("<Configure>", self._draw)
@@ -129,6 +130,10 @@ class Button(Canvas):
         self.bind("<Leave>", self._on_leave)
         self.bind("<ButtonPress-1>", self._on_press)
         self.bind("<ButtonRelease-1>", self._on_release)
+        self.bind("<FocusIn>", self._on_focus_in)
+        self.bind("<FocusOut>", self._on_focus_out)
+        self.bind("<Return>", self._on_key)
+        self.bind("<space>", self._on_key)
         self._draw()
 
     def _colors(self):
@@ -150,6 +155,9 @@ class Button(Canvas):
                  fill=bg, outline=border, width=1)
         self.create_text(w / 2, h / 2, text=self._text, fill=fg,
                          font=self._font, anchor="center")
+        if self._focused and self._state != "disabled":
+            _rounded(self, 1, 1, w - 2, h - 2, self._radius,
+                     fill="", outline=theme.ACCENT, width=2)
         Canvas.configure(self, cursor="hand2" if self._state != "disabled" else "")
 
     def configure(self, **kwargs) -> None:
@@ -175,8 +183,26 @@ class Button(Canvas):
         self._pressed = False
         self._draw()
 
+    def _on_focus_in(self, _event=None) -> None:
+        self._focused = True
+        self._draw()
+
+    def _on_focus_out(self, _event=None) -> None:
+        self._focused = False
+        self._pressed = False
+        self._draw()
+
+    def _on_key(self, _event=None):
+        if self._state != "disabled" and self._command:
+            self._command()
+        return "break"
+
     def _on_press(self, _event=None) -> None:
         if self._state != "disabled":
+            try:
+                self.focus_set()
+            except Exception:
+                pass
             self._pressed = True
             self._draw()
 
@@ -196,12 +222,14 @@ class StatusPill(Canvas):
         self._font = theme.font(10, True)
         super().__init__(master, height=theme.s(32), width=theme.s(200), bg=theme.BG,
                          highlightthickness=0, bd=0)
-        self.status = status
-        self.text = text
+        self.status = ""
+        self.text = ""
         self.bind("<Configure>", lambda _e: self._draw())
         self.set_status(status, text)
 
     def set_status(self, status: str, text: str) -> None:
+        if status == self.status and text == self.text:
+            return
         self.status = status
         self.text = text
         self.configure(width=max(theme.s(120), _text_width(self, text, self._font) + theme.s(44)))
@@ -290,7 +318,7 @@ class Toggle(Frame):
         self._command = command
         box = theme.s(20)
         self._canvas = Canvas(self, width=box, height=box, bg=self["bg"],
-                              highlightthickness=0, bd=0, cursor="hand2")
+                              highlightthickness=0, bd=0, cursor="hand2", takefocus=1)
         self._canvas.pack(side="left", padx=(0, theme.s(8)))
         from tkinter import Label
         self._label = Label(self, text=label, bg=self["bg"], fg=theme.TEXT_SOFT,
@@ -301,10 +329,23 @@ class Toggle(Frame):
             widget.bind("<Enter>", lambda _e: self._hover(True))
             widget.bind("<Leave>", lambda _e: self._hover(False))
         self._hovered = False
+        self._focused = False
+        self._canvas.bind("<FocusIn>", self._on_focus_in)
+        self._canvas.bind("<FocusOut>", self._on_focus_out)
+        self._canvas.bind("<Return>", self._click)
+        self._canvas.bind("<space>", self._click)
         self._draw()
 
     def _hover(self, on: bool) -> None:
         self._hovered = on
+        self._draw()
+
+    def _on_focus_in(self, _event=None) -> None:
+        self._focused = True
+        self._draw()
+
+    def _on_focus_out(self, _event=None) -> None:
+        self._focused = False
         self._draw()
 
     def _draw(self) -> None:
@@ -319,8 +360,14 @@ class Toggle(Frame):
         if on:
             c.create_text(box / 2, box / 2, text="✓", fill="#1c1507",
                           font=theme.font(10, True), anchor="center")
+        if self._focused:
+            _rounded(c, 0, 0, box, box, theme.s(6), fill="", outline=theme.ACCENT, width=2)
 
     def _click(self, _event=None) -> None:
+        try:
+            self._canvas.focus_set()
+        except Exception:
+            pass
         self.set(not self.var.get())
         if self._command:
             self._command()
@@ -346,11 +393,14 @@ class Choice(Frame):
         self.var = StringVar()
         self._on_change = on_change
         self._hovered = False
+        self._focused = False
+        self._state = "normal"
         from tkinter import Label
         Label(self, text=label, bg=self["bg"], fg=theme.MUTED,
               font=theme.font(9), anchor="w", bd=0).pack(fill="x", pady=(0, theme.s(5)))
         self.canvas = Canvas(self, width=theme.s(width * 9), height=theme.s(34),
-                             bg=self["bg"], highlightthickness=0, bd=0, cursor="hand2")
+                             bg=self["bg"], highlightthickness=0, bd=0, cursor="hand2",
+                             takefocus=1)
         self.canvas.pack(fill="x")
         self.menu = Menu(self, tearoff=0, bg=theme.SURFACE_2, fg=theme.TEXT,
                          activebackground=theme.GIRL_DIM, activeforeground=theme.TEXT,
@@ -359,25 +409,49 @@ class Choice(Frame):
         self.canvas.bind("<Button-1>", self._popup)
         self.canvas.bind("<Enter>", lambda _e: self._hover(True))
         self.canvas.bind("<Leave>", lambda _e: self._hover(False))
+        self.canvas.bind("<FocusIn>", self._on_focus_in)
+        self.canvas.bind("<FocusOut>", self._on_focus_out)
+        self.canvas.bind("<Return>", self._popup)
+        self.canvas.bind("<space>", self._popup)
+        self.canvas.bind("<Down>", self._popup)
         self.set(current)
 
     def _hover(self, on: bool) -> None:
         self._hovered = on
         self._draw()
 
+    def _on_focus_in(self, _event=None) -> None:
+        self._focused = True
+        self._draw()
+
+    def _on_focus_out(self, _event=None) -> None:
+        self._focused = False
+        self._draw()
+
     def _draw(self) -> None:
         c = self.canvas
         w, h = max(2, c.winfo_width()), max(2, c.winfo_height())
-        bg = theme.SURFACE_3 if self._hovered else theme.SURFACE_2
+        disabled = self._state == "disabled"
+        bg = theme.SURFACE_2 if disabled else (theme.SURFACE_3 if self._hovered else theme.SURFACE_2)
         c.delete("all")
         _rounded(c, 1, 1, w - 2, h - 2, theme.s(8),
                  fill=bg, outline=theme.LINE, width=1)
-        c.create_text(theme.s(12), h / 2, text=self.var.get() or "请选择", fill=theme.TEXT,
+        fg = theme.MUTED if disabled else theme.TEXT
+        c.create_text(theme.s(12), h / 2, text=self.var.get() or "请选择", fill=fg,
                       font=theme.font(10), anchor="w")
         c.create_text(w - theme.s(12), h / 2, text="▾", fill=theme.MUTED,
                       font=theme.font(10), anchor="e")
+        if self._focused and not disabled:
+            _rounded(c, 1, 1, w - 2, h - 2, theme.s(8), fill="", outline=theme.ACCENT, width=2)
+        Canvas.configure(self, cursor="" if disabled else "hand2")
 
     def _popup(self, _event=None) -> None:
+        if self._state == "disabled":
+            return "break"
+        try:
+            self.canvas.focus_set()
+        except Exception:
+            pass
         self.menu.delete(0, "end")
         for text in self.labels:
             self.menu.add_command(
@@ -389,6 +463,7 @@ class Choice(Frame):
                                self.canvas.winfo_rooty() + self.canvas.winfo_height() + 2)
         finally:
             self.menu.grab_release()
+        return "break"
 
     def _select(self, text: str) -> None:
         self.var.set(text)
@@ -421,7 +496,7 @@ class Choice(Frame):
 
     def configure(self, **kwargs) -> None:
         if "state" in kwargs:
-            kwargs.pop("state")
+            self._state = str(kwargs.pop("state"))
         if kwargs:
             super().configure(**kwargs)
         self._draw()
@@ -445,11 +520,20 @@ class Slider(Frame):
                                  font=theme.font(10, True), anchor="e", bd=0)
         self.value_label.pack(side="right")
         self.canvas = Canvas(self, width=1, height=22, bg=self["bg"],
-                             highlightthickness=0, bd=0, cursor="hand2")
+                             highlightthickness=0, bd=0, cursor="hand2", takefocus=1)
         self.canvas.pack(fill="x")
         self.canvas.bind("<Configure>", lambda _e: self._draw())
         self.canvas.bind("<Button-1>", self._drag)
         self.canvas.bind("<B1-Motion>", self._drag)
+        self._focused = False
+        self.canvas.bind("<FocusIn>", self._on_focus_in)
+        self.canvas.bind("<FocusOut>", self._on_focus_out)
+        self.canvas.bind("<Left>", lambda _e: self._nudge(-1))
+        self.canvas.bind("<Down>", lambda _e: self._nudge(-1))
+        self.canvas.bind("<Right>", lambda _e: self._nudge(1))
+        self.canvas.bind("<Up>", lambda _e: self._nudge(1))
+        self.canvas.bind("<Home>", lambda _e: self.set(self.lo))
+        self.canvas.bind("<End>", lambda _e: self.set(self.hi))
         self.var.trace_add("write", lambda *_: self._refresh())
         self._refresh()
 
@@ -473,8 +557,27 @@ class Slider(Frame):
         x = w * ratio
         c.create_oval(x - thumb, cy - thumb, x + thumb, cy + thumb,
                       fill=theme.TEXT, outline=theme.ACCENT, width=2)
+        if self._focused:
+            c.create_oval(x - thumb - 3, cy - thumb - 3, x + thumb + 3, cy + thumb + 3,
+                          outline=theme.ACCENT, width=1)
+
+    def _on_focus_in(self, _event=None) -> None:
+        self._focused = True
+        self._draw()
+
+    def _on_focus_out(self, _event=None) -> None:
+        self._focused = False
+        self._draw()
+
+    def _nudge(self, steps: int):
+        self.set(self.var.get() + steps * self.resolution)
+        return "break"
 
     def _drag(self, event) -> None:
+        try:
+            self.canvas.focus_set()
+        except Exception:
+            pass
         w = max(1, self.canvas.winfo_width())
         ratio = max(0.0, min(1.0, event.x / w))
         raw = self.lo + ratio * (self.hi - self.lo)
@@ -508,6 +611,7 @@ class LogView(Frame):
         self.text.tag_configure("error", foreground=theme.ERR)
         self.text.tag_configure("warn", foreground=theme.WARN)
         self.text.tag_configure("ok", foreground=theme.OK)
+        self._lines: list[str] = []
 
     def _tag(self, line: str) -> str:
         low = line.lower()
@@ -524,13 +628,26 @@ class LogView(Frame):
         return ""
 
     def set_lines(self, lines: list[str]) -> None:
+        lines = list(lines)
+        if lines == self._lines:
+            return
+        common = 0
+        limit = min(len(self._lines), len(lines))
+        while common < limit and self._lines[common] == lines[common]:
+            common += 1
+        try:
+            at_bottom = self.text.yview()[1] >= 0.999
+        except Exception:
+            at_bottom = True
         self.text.configure(state="normal")
-        self.text.delete("1.0", "end")
-        if lines:
-            for line in lines:
-                tag = self._tag(line)
-                self.text.insert("end", line + "\n", tag if tag else ())
-        self.text.see("end")
+        if common < len(self._lines):
+            self.text.delete(f"{common + 1}.0", "end")
+        for line in lines[common:]:
+            tag = self._tag(line)
+            self.text.insert("end", line + "\n", tag if tag else ())
+        self._lines = lines
+        if at_bottom:
+            self.text.see("end")
         self.text.configure(state="disabled")
 
 
@@ -560,54 +677,104 @@ class Segmented(Frame):
         self._on_select(key)
 
 
-class AsyncRunner:
-    """Runs blocking HTTP/process calls off the Tk main thread."""
+class ScrollableFrame(Frame):
+    """Vertically scrollable container; add content to `.body`.
 
-    def __init__(self, root):
-        self.root = root
-        self._busy = False
+    Call ``bind_wheel_to_children()`` once the content exists so the wheel works
+    over labels/cards too, not only over the empty canvas background.
+    """
 
-    @property
-    def busy(self) -> bool:
-        return self._busy
+    def __init__(self, master, *, bg: str = theme.BG):
+        super().__init__(master, bg=bg, bd=0, highlightthickness=0)
+        self.bg = bg
+        self.columnconfigure(0, weight=1)
+        self.rowconfigure(0, weight=1)
+        self.canvas = Canvas(self, bg=bg, highlightthickness=0, bd=0)
+        self.scrollbar = ttk.Scrollbar(self, orient="vertical", command=self.canvas.yview)
+        self.hbar = ttk.Scrollbar(self, orient="horizontal", command=self.canvas.xview)
+        self.canvas.configure(yscrollcommand=self.scrollbar.set, xscrollcommand=self.hbar.set)
+        self.canvas.grid(row=0, column=0, sticky="nsew")
+        self.scrollbar.grid(row=0, column=1, sticky="ns")
+        self._hbar_visible = False
+        self.body = Frame(self.canvas, bg=bg, bd=0, highlightthickness=0)
+        self._window = self.canvas.create_window((0, 0), window=self.body, anchor="nw")
+        self.body.bind("<Configure>", self._on_body_configure)
+        self.canvas.bind("<Configure>", self._on_canvas_configure)
+        self.canvas.bind("<MouseWheel>", self._on_wheel)
+        self.canvas.bind("<Button-4>", lambda _e: self._scroll_units(-3))
+        self.canvas.bind("<Button-5>", lambda _e: self._scroll_units(3))
 
-    def run(self, fn: Callable[[], Any], on_done: Callable[[Any], None] | None = None,
-            on_error: Callable[[Exception], None] | None = None) -> None:
-        if self._busy:
-            return
-        self._busy = True
+    def _on_body_configure(self, _event=None) -> None:
+        try:
+            width = self.canvas.winfo_width()
+            if width > 1:
+                self._fit_width(width)
+            self.canvas.configure(scrollregion=self.canvas.bbox("all"))
+        except Exception:
+            pass
 
-        def worker():
-            try:
-                result = fn()
-            except Exception as exc:  # noqa: BLE001 - surfaced to UI callback
-                self.root.after(0, self._finish_error, exc, on_error)
-            else:
-                self.root.after(0, self._finish_ok, result, on_done)
+    def _on_canvas_configure(self, event) -> None:
+        try:
+            self._fit_width(event.width)
+        except Exception:
+            pass
 
-        threading.Thread(target=worker, daemon=True).start()
-
-    def _finish_ok(self, result, callback):
-        self._busy = False
-        if callback:
-            callback(result)
-
-    def _finish_error(self, exc, callback):
-        self._busy = False
-        if callback:
-            callback(exc)
+    def _fit_width(self, width: int) -> None:
+        """Fill the viewport, or let content keep its natural width + scroll horizontally."""
+        body_w = self.body.winfo_reqwidth()
+        if body_w > width:
+            self.canvas.itemconfigure(self._window, width=body_w)
+            if not self._hbar_visible:
+                self.hbar.grid(row=1, column=0, sticky="ew")
+                self._hbar_visible = True
         else:
-            error(self.root, str(exc))
+            self.canvas.itemconfigure(self._window, width=width)
+            if self._hbar_visible:
+                self.hbar.grid_remove()
+                self._hbar_visible = False
+
+    def _scroll_units(self, units: int):
+        self.canvas.yview_scroll(units, "units")
+        return "break"
+
+    def _on_wheel(self, event):
+        delta = getattr(event, "delta", 0)
+        if delta:
+            if getattr(event, "state", 0) & 0x0001:
+                self.canvas.xview_scroll(-3 if delta > 0 else 3, "units")
+                return "break"
+            return self._scroll_units(-3 if delta > 0 else 3)
+        return "break"
+
+    def bind_wheel_to_children(self) -> None:
+        """Route wheel events over nested widgets to this scroll container."""
+        for widget in self._walk(self.body):
+            # Tables and text boxes keep their own wheel scrolling.
+            if isinstance(widget, (ttk.Treeview, Text)):
+                continue
+            widget.bind("<MouseWheel>", self._on_wheel, add="+")
+            widget.bind("<Button-4>", lambda _e: self._scroll_units(-3), add="+")
+            widget.bind("<Button-5>", lambda _e: self._scroll_units(3), add="+")
+
+    @staticmethod
+    def _walk(widget):
+        for child in widget.winfo_children():
+            yield child
+            yield from ScrollableFrame._walk(child)
 
 
 def _dialog(master, title: str, message: str, *, confirm: bool = False) -> bool:
-    """Rounded in-app modal dialog; falls back to native messagebox."""
+    """Rounded in-app modal dialog with keyboard support; falls back to messagebox."""
     try:
         win = Toplevel(master)
         win.withdraw()
         win.overrideredirect(True)
         win.configure(bg=theme.BG)
         win.resizable(False, False)
+        try:
+            win.transient(master.winfo_toplevel())
+        except Exception:
+            pass
         card = Card(win, pad=22, radius=16, bg=theme.SURFACE, border=theme.LINE)
         card.pack(padx=1, pady=1)
         card.canvas.configure(bg=theme.BG)
@@ -625,31 +792,44 @@ def _dialog(master, title: str, message: str, *, confirm: bool = False) -> bool:
 
         def close(value: bool):
             result["value"] = value
+            try:
+                win.grab_release()
+            except Exception:
+                pass
             win.destroy()
 
+        ok_button = Button(bar, "确定" if confirm else "知道了", variant="primary",
+                           command=lambda: close(True))
         if confirm:
             Button(bar, "取消", variant="ghost", command=lambda: close(False)
                    ).pack(side="right", padx=(8, 0))
-            Button(bar, "确定", variant="primary", command=lambda: close(True)
-                   ).pack(side="right")
-        else:
-            Button(bar, "知道了", variant="primary", command=lambda: close(True)
-                   ).pack(side="right")
+        ok_button.pack(side="right")
         win.bind("<Escape>", lambda _e: close(False))
+        win.bind("<Return>", lambda _e: close(True))
+        win.bind("<KP_Enter>", lambda _e: close(True))
+        win.protocol("WM_DELETE_WINDOW", lambda: close(False))
 
         win.update_idletasks()
         w = win.winfo_reqwidth()
         h = win.winfo_reqheight()
         try:
-            x = master.winfo_rootx() + max(0, (master.winfo_width() - w) // 2)
-            y = master.winfo_rooty() + max(0, (master.winfo_height() - h) // 2)
+            top = master.winfo_toplevel()
+            x = top.winfo_rootx() + max(0, (top.winfo_width() - w) // 2)
+            y = top.winfo_rooty() + max(0, (top.winfo_height() - h) // 2)
         except Exception:
             x, y = 120, 120
         win.geometry(f"{w}x{h}+{x}+{y}")
         win.deiconify()
         win.lift()
-        win.attributes("-topmost", True)
+        try:
+            win.attributes("-topmost", True)
+        except Exception:
+            pass
         win.grab_set()
+        try:
+            ok_button.focus_set()
+        except Exception:
+            pass
         win.focus_force()
         master.wait_window(win)
         return result["value"]
@@ -668,3 +848,16 @@ def error(master, message: str) -> None:
 
 def confirm(master, message: str) -> bool:
     return _dialog(master, "请确认", message, confirm=True)
+
+
+def notify(master, message: str) -> None:
+    """Non-modal success feedback: status-bar toast when available, else a dialog."""
+    try:
+        top = master.winfo_toplevel()
+        toast = getattr(top, "show_toast", None)
+        if callable(toast):
+            toast(str(message))
+            return
+    except Exception:
+        pass
+    info(master, message)

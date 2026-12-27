@@ -7,7 +7,7 @@ from client import theme
 from client.payloads import build_advanced_payload, build_llm_payload, build_voice_payload
 from client.ui.pages import Page
 from client.ui.widgets import (Button, Card, CardHeader, Choice, Field, Segmented,
-                               Slider, Toggle, error, info)
+                               ScrollableFrame, Slider, Toggle, confirm, error, notify)
 
 
 class SettingsPage(Page):
@@ -19,14 +19,18 @@ class SettingsPage(Page):
         self.rowconfigure(1, weight=1)
         self.columnconfigure(0, weight=1)
         self.presets: list[dict] = []
+        self._loaded_snapshot: dict | None = None
+        self._service_active: bool | None = None
 
         self.segment = Segmented(self, [
             ("llm", "大模型与身份"), ("voice", "语音与演出"), ("advanced", "引擎与缓存")
         ], self._show_tab)
         self.segment.grid(row=0, column=0, sticky="w", pady=(0, 10))
 
-        card = Card(self, pad=18)
-        card.grid(row=1, column=0, sticky="nsew")
+        scroll = ScrollableFrame(self)
+        scroll.grid(row=1, column=0, sticky="nsew")
+        card = Card(scroll.body, pad=18)
+        card.pack(fill="x", padx=(0, 2), pady=(0, 2))
         self.tabs = card.body
         self.tabs.rowconfigure(0, weight=1)
         self.tabs.columnconfigure(0, weight=1)
@@ -35,12 +39,16 @@ class SettingsPage(Page):
         self._build_voice_tab()
         self._build_advanced_tab()
         self._show_tab("llm", notify=False)
+        scroll.bind_wheel_to_children()
 
         bar = Frame(self, bg=theme.BG, bd=0)
         bar.grid(row=2, column=0, sticky="e", pady=(10, 0))
-        Button(bar, "重新读取", variant="ghost", command=self.reload).pack(
-            side="left", padx=(0, 8))
-        Button(bar, "保存设置", variant="primary", command=self._save).pack(side="left")
+        self.btn_reload = Button(bar, "重新读取", variant="ghost",
+                                 command=self._on_reload_click)
+        self.btn_reload.pack(side="left", padx=(0, 8))
+        self.btn_save = Button(bar, "保存设置", variant="primary", command=self._save)
+        self.btn_save.pack(side="left")
+        self._set_active(False)
 
     def _make_tab(self, key: str) -> Frame:
         tab = Frame(self.tabs, bg=theme.SURFACE, bd=0, highlightthickness=0)
@@ -186,14 +194,75 @@ class SettingsPage(Page):
                  f"Stockfish 可用：{'是' if advanced.get('has_stockfish') else '否'}\n"
                  "复盘深度保持固定以保证评分可复现；缓存策略在下次清理时生效。"
         )
+        self._loaded_snapshot = self._form_snapshot()
 
-    def reload(self) -> None:
-        if self.app.service.status not in ("running", "external"):
+    def _form_snapshot(self) -> dict:
+        return {
+            "llm_api_url": self.api_url.get(),
+            "llm_model_id": self.model_id.get(),
+            "llm_api_mode": self.api_mode.get(),
+            "user_name": self.user_name.get(),
+            "llm_api_key": self.api_key.get(),
+            "clear_api_key": self.clear_key.get(),
+            "siliconflow_tts_model": self.sf_model.get(),
+            "siliconflow_tts_key": self.sf_key.get(),
+            "provider": self.provider.get(),
+            "language": self.language.get(),
+            "voice_enabled": self.voice_enabled.get(),
+            "disable_thinking": self.disable_thinking.get(),
+            "volume": self.volume.get(),
+            "speed": self.speed.get(),
+            "sfx_volume": self.sfx_volume.get(),
+            "stockfish_path": self.stockfish_path.get(),
+            "cache_days": self.cache_days.get(),
+            "cache_max_files": self.cache_max_files.get(),
+        }
+
+    def _is_dirty(self) -> bool:
+        return self._loaded_snapshot is not None and self._form_snapshot() != self._loaded_snapshot
+
+    def _set_active(self, active: bool) -> None:
+        if active == self._service_active:
             return
+        self._service_active = active
+        state = "normal" if active else "disabled"
+        self.btn_reload.configure(state=state)
+        self.btn_save.configure(state=state)
+        if not active:
+            self.availability.configure(text="服务未运行，启动服务后可读取与保存设置。")
+
+    def _on_reload_click(self) -> None:
+        if self._service_active and self._is_dirty():
+            if not confirm(self, "放弃尚未保存的修改并重新读取设置？"):
+                return
+        self.reload(force=True)
+
+    def reload(self, force: bool = False) -> None:
+        svc = self.app.service
+        active = svc.status in ("running", "external")
+        self._set_active(active)
+        if not active:
+            return
+        if not force and self._is_dirty():
+            return  # never clobber edits the user has not saved yet
+        api = self.app.api
+
+        def still_valid() -> bool:
+            return self.app.service.status in ("running", "external") and self.app.api is api
+
+        def done(result):
+            if still_valid():
+                self._apply(*result)
+
+        def failed(exc):
+            if still_valid():
+                error(self, str(exc))
+
         self.app.run_async(
-            lambda: (self.app.api.get_llm_settings(), self.app.api.get_advanced_settings()),
-            on_done=lambda res: self._apply(*res),
-            on_error=lambda exc: error(self, str(exc)),
+            lambda: (api.get_llm_settings(), api.get_advanced_settings()),
+            on_done=done,
+            on_error=failed,
+            key=f"settings:reload:{api.base_url}", coalesce=True,
         )
 
     def _save(self) -> None:
@@ -226,17 +295,42 @@ class SettingsPage(Page):
         })
 
         def work():
-            if llm_payload:
-                self.app.api.save_llm_settings(llm_payload)
-            if voice_payload:
-                self.app.api.save_voice_settings(voice_payload)
-            if advanced_payload:
-                self.app.api.save_advanced_settings(advanced_payload)
-            return self.app.api.get_llm_settings(), self.app.api.get_advanced_settings()
+            api = self.app.api
+            errors: list[str] = []
+            steps = (
+                ("大模型", api.save_llm_settings, llm_payload),
+                ("语音", api.save_voice_settings, voice_payload),
+                ("引擎与缓存", api.save_advanced_settings, advanced_payload),
+            )
+            for label, save, payload in steps:
+                if not payload:
+                    continue
+                try:
+                    save(payload)
+                except Exception as exc:  # noqa: BLE001 - report all partial failures
+                    errors.append(f"{label}：{exc}")
+            return api.get_llm_settings(), api.get_advanced_settings(), errors
+
+        def saved(res):
+            if self.app.service.status not in ("running", "external"):
+                return
+            settings, advanced, errors = res
+            self._apply(settings, advanced)
+            if errors:
+                error(self, "部分设置未保存：\n" + "\n".join(errors))
+            else:
+                notify(self, "设置已保存")
 
         self.app.run_async(work,
-                           on_done=lambda res: (self._apply(*res), info(self, "设置已保存")),
-                           on_error=lambda exc: error(self, str(exc)))
+                           on_done=saved,
+                           on_error=lambda exc: error(self, str(exc)),
+                           key="settings:save", coalesce=True)
 
     def on_activate(self) -> None:
         self.reload()
+
+    def on_service_change(self) -> None:
+        active = self.app.service.status in ("running", "external")
+        self._set_active(active)
+        if active:
+            self.reload()

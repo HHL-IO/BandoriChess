@@ -14,8 +14,10 @@ import mimetypes
 import os
 from pathlib import Path
 import re
+import threading
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlparse
+from bandori_chess import __version__
 from bandori_chess.game_session import ChessGameSession
 from bandori_chess.personas import PersonaCatalog
 from bandori_chess.review_engine import ChessEngineService
@@ -187,6 +189,9 @@ class BandoriChessApp:
         self.local_voice = LocalVoice(runtime / "tts_cache")
         engine_override = str(ConfigManager(config_path).load().get("engine_stockfish_path", "") or "")
         self.engine = ChessEngineService(assets, stockfish_override=engine_override)
+        self._warmup_lock = threading.Lock()
+        self._warmup: dict[str, str] = {"state": "idle", "message": ""}
+        self._warmup_thread: threading.Thread | None = None
         try:
             self.session = ChessGameSession(
                 self.catalog, self.engine, self.bridge, snapshot_path=runtime / "active_game.json"
@@ -195,18 +200,62 @@ class BandoriChessApp:
             self.close()
             raise
 
+    def warmup_status(self) -> dict[str, str]:
+        with self._warmup_lock:
+            return dict(self._warmup)
+
+    def _set_warmup(self, state: str, message: str = "") -> None:
+        with self._warmup_lock:
+            self._warmup = {"state": state, "message": message}
+
     def warmup_voice(self, *, on_status=None) -> bool:
         voice_cfg = self.bridge.get_voice_settings_public()
         if voice_cfg["provider"] != "local" or not voice_cfg["enabled"] or not voice_cfg["local_installed"]:
+            self._set_warmup("disabled", "未启用本地语音")
             return False
         character = self.session.character
         try:
             _, reference, transcript = self.tts_cloner._find_ref_audio(character)
         except Exception:
             reference, transcript = None, ""
+        self._set_warmup("warming", "正在加载本地 Qwen3-TTS 模型到显卡，请稍候…")
         if on_status:
             on_status("正在加载本地 Qwen3-TTS 模型到显卡，请稍候…")
-        self.local_voice.warmup(reference=reference, transcript=transcript, language=voice_cfg["language"])
+        try:
+            self.local_voice.warmup(reference=reference, transcript=transcript, language=voice_cfg["language"])
+        except Exception as exc:
+            self._set_warmup("failed", f"预加载失败：{exc}")
+            raise
+        self._set_warmup("ready", "本地语音模型已就绪")
+        if on_status:
+            on_status("本地语音模型已就绪")
+        return True
+
+    def start_warmup_async(self, *, on_status=None) -> bool:
+        """Warm the local TTS model in the background; HTTP is already serving."""
+        voice_cfg = self.bridge.get_voice_settings_public()
+        if voice_cfg["provider"] != "local" or not voice_cfg["enabled"] or not voice_cfg["local_installed"]:
+            self._set_warmup("disabled", "未启用本地语音")
+            return False
+        with self._warmup_lock:
+            if self._warmup.get("state") in ("warming", "ready"):
+                return True
+            self._warmup = {"state": "warming", "message": "正在加载本地 Qwen3-TTS 模型到显卡，请稍候…"}
+
+        def worker() -> None:
+            try:
+                self.warmup_voice(on_status=on_status)
+            except Exception as exc:
+                self._set_warmup("failed", f"预加载失败：{exc}")
+                if on_status:
+                    try:
+                        on_status(f"预加载失败：{exc}，将继续启动页面")
+                    except Exception:
+                        pass
+
+        thread = threading.Thread(target=worker, daemon=True, name="bandori-tts-warmup")
+        self._warmup_thread = thread
+        thread.start()
         return True
 
     def close(self):
@@ -215,6 +264,9 @@ class BandoriChessApp:
         self.bridge.close()
         self.tts_cloner.close()
         self.local_voice.close()
+        thread = self._warmup_thread
+        if thread is not None and thread.is_alive() and thread is not threading.current_thread():
+            thread.join(timeout=1.0)
 
 
 def _dir_stats(path: Path, suffixes: tuple[str, ...] | None = None) -> dict[str, int]:
@@ -262,12 +314,14 @@ def collect_diagnostics(app: BandoriChessApp) -> dict[str, Any]:
     return {
         "ok": True,
         "app": "bandori-chess-web",
+        "version": __version__,
         "pid": os.getpid(),
         "engine": app.engine.engine_name,
         "has_stockfish": app.engine.has_stockfish,
         "characters": len(app.catalog.list_all()),
         "outfits": sum(len(items) for items in app.web_models.outfits.values()),
         "local_installed": voice.get("local_installed", False),
+        "voice_warmup": app.warmup_status(),
         "runtime": {
             "chess_db_bytes": db_bytes,
             "snapshot": snapshot_info,
@@ -421,6 +475,9 @@ def create_http_server(
                         "has_stockfish": app.engine.has_stockfish,
                         "pid": os.getpid(),
                         "app": "bandori-chess-web",
+                        "version": __version__,
+                        "capabilities": ["voice_warmup", "diagnostics", "advanced_settings", "cache_prune"],
+                        "voice_warmup": app.warmup_status(),
                     })
                     return
 

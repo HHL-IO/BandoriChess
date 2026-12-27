@@ -2,14 +2,15 @@
 from __future__ import annotations
 
 from pathlib import Path
+import time
 import tkinter as tk
 from tkinter import Canvas, Frame, Label
 from typing import Any, Callable
 
-from client import theme
+from client import __version__ as CLIENT_VERSION, browser, theme, webview
 from client.config import ClientConfig, ClientConfigStore, config_path_for
 from client.lock import SingleInstanceLock
-from client.service import ManagedService
+from client.service import ManagedService, ServiceCancelled
 from client.ui import widgets
 from client.ui.pages import Page
 from client.ui.pages.data_page import DataPage
@@ -99,7 +100,12 @@ class ControlPanel(tk.Tk):
         self.service = ManagedService(self.project_root, self.config)
         self.runner = widgets.AsyncRunner(self)
         self._last_status: str | None = None
+        self._last_sig: tuple | None = None
         self._closing = False
+        self._closed_ui = False
+        self._toast_text = ""
+        self._toast_until = 0.0
+        self._version_warned: set[str] = set()
         self._nav: dict[str, NavButton] = {}
 
         theme.apply_theme(self)
@@ -114,16 +120,19 @@ class ControlPanel(tk.Tk):
         self._build_header()
         self._build_body()
         self._build_statusbar()
+        for idx, key in enumerate(TAB_KEYS):
+            self.bind(f"<Control-Key-{idx + 1}>", lambda _e, k=key: self.select_tab(k))
 
         if self.config.auto_start_service:
             self.run_async(self.service.start,
                            on_done=lambda _: self.refresh_status(),
-                           on_error=self._report_error)
+                           on_error=self._handle_service_error,
+                           key="service:start", coalesce=True)
         else:
             self.run_async(self.service.probe,
                            on_done=lambda _: self.refresh_status(),
                            on_error=self._report_error)
-        self.after(800, self._tick)
+        self.after(600, self._tick)
 
     def _build_header(self) -> None:
         bar = Frame(self, bg=theme.BG, bd=0, height=theme.s(74), highlightthickness=0)
@@ -235,11 +244,19 @@ class ControlPanel(tk.Tk):
 
     def run_async(self, fn: Callable[[], Any],
                   on_done: Callable[[Any], None] | None = None,
-                  on_error: Callable[[Exception], None] | None = None) -> None:
-        self.runner.run(fn, on_done, on_error or self._report_error)
+                  on_error: Callable[[Exception], None] | None = None,
+                  *, key: str | None = None, coalesce: bool = False) -> bool:
+        return self.runner.run(fn, on_done, on_error or self._report_error,
+                               key=key, coalesce=coalesce)
 
     def _report_error(self, exc: Exception) -> None:
         widgets.error(self, str(exc))
+
+    def _handle_service_error(self, exc: Exception) -> None:
+        if isinstance(exc, ServiceCancelled):
+            self.refresh_status()
+            return
+        self._report_error(exc)
 
     def report_callback_exception(self, exc, val, tb) -> None:
         """Never swallow UI callback tracebacks inside a windowed EXE."""
@@ -252,19 +269,42 @@ class ControlPanel(tk.Tk):
         widgets.error(self, str(val))
 
     def open_browser(self) -> None:
+        status = webview.game_window_status()
+        if status["level"] == "missing-runtime":
+            if widgets.confirm(
+                    self, "未检测到 Microsoft WebView2 Runtime，独立对弈窗口可能无法显示。\n"
+                          "是否改用系统浏览器打开？"):
+                self._open_in_system_browser()
+                return
         try:
             self.service.open_browser()
+        except Exception as exc:  # noqa: BLE001 - offer a working fallback
+            if widgets.confirm(self, f"无法打开独立对弈窗口：{exc}\n\n是否改用系统浏览器打开？"):
+                self._open_in_system_browser()
+            else:
+                widgets.error(self, f"无法打开对弈页面：{exc}")
+
+    def _open_in_system_browser(self) -> None:
+        url = self.service.api.base_url + "/"
+        try:
+            browser.open_external(url)
+            self.service.append_log(f"[client] 已改用系统浏览器打开：{url}")
+            self.show_toast("已在系统浏览器中打开对弈页面")
         except Exception as exc:  # noqa: BLE001 - surfaced in-app
-            widgets.error(self, f"无法打开对弈页面：{exc}")
+            widgets.error(self, f"无法打开系统浏览器：{exc}")
 
     def _toggle_service(self) -> None:
-        if self.service.status in ("running", "external"):
+        if self.service.starting or self.service.status in ("running", "external", "starting"):
             self._stop_service()
         else:
             self._start_service()
 
     def _start_service(self) -> None:
-        self.run_async(self.service.start, on_done=lambda _: self.refresh_status())
+        if self.service.starting or self.service.status == "starting":
+            return
+        self.run_async(self.service.start, on_done=lambda _: self.refresh_status(),
+                       on_error=self._handle_service_error,
+                       key="service:start", coalesce=True)
 
     def _stop_service(self) -> None:
         svc = self.service
@@ -272,7 +312,9 @@ class ControlPanel(tk.Tk):
                 self, "当前连接的是非本客户端启动的服务，确定要停止它吗？"):
             return
         self.run_async(lambda: svc.stop(include_external=True),
-                       on_done=lambda _: self.refresh_status())
+                       on_done=lambda _: self.refresh_status(),
+                       on_error=self._handle_service_error,
+                       key="service:stop", coalesce=True)
 
     def update_config(self, cfg: ClientConfig) -> None:
         self.config = cfg
@@ -284,55 +326,164 @@ class ControlPanel(tk.Tk):
         return self.service.api
 
     def refresh_status(self) -> None:
-        self.run_async(self.service.probe, on_done=self._sync_status)
+        if self._closing:
+            return
+        if self.service.starting or self.service.status == "starting":
+            # The start worker already polls /api/health; just reflect its state.
+            self._sync_status()
+            return
+        if not self.run_async(self.service.probe, on_done=self._sync_status,
+                              key="probe", coalesce=True):
+            self._sync_status()
 
     def _sync_status(self, _health=None) -> None:
-        status = self.service.status
-        short = {
-            "running": "运行中", "external": "已连接外部服务",
-            "starting": "启动中…", "stopped": "未启动", "error": "启动失败",
-        }
-        self.toolbar_status.set_status(status, short.get(status, status))
+        if self._closing:
+            return
+        raw_status = self.service.status
+        starting = bool(getattr(self.service, "starting", False))
+        status = "starting" if starting and raw_status in ("stopped", "error") else raw_status
         health = self.service.health or {}
         engine = health.get("engine", "—")
         pid = self.service.pid or "—"
-        self.nav_engine.configure(text=f"引擎  {engine}")
-        self.statusbar.configure(
-            text=f"地址 {self.service.api.base_url}/   ·   PID {pid}   ·   引擎 {engine}"
-        )
-        active = status in ("running", "external")
-        self.btn_open.configure(state="normal" if active else "disabled")
-        self.btn_toggle.configure(
-            text="停止服务" if active else "启动服务",
-            variant="danger" if active else "secondary",
-            state="disabled" if status == "starting" else "normal",
-        )
+        warmup = (health.get("voice_warmup") or {}).get("state") if isinstance(health, dict) else None
+        toast = self._toast_text if time.monotonic() < self._toast_until else ""
+        sig = (status, engine, pid, warmup, self.service.api.base_url, toast)
+        if sig != self._last_sig:
+            self._last_sig = sig
+            self._check_service_compat(health, status)
+            short = {
+                "running": "运行中", "external": "已连接外部服务",
+                "starting": "启动中…", "stopped": "未启动", "error": "启动失败",
+            }
+            label = short.get(status, status)
+            if status in ("running", "external") and warmup == "warming":
+                label += " · 语音预热中"
+            self.toolbar_status.set_status(status, label)
+            self.nav_engine.configure(text=f"引擎  {engine}")
+            self.statusbar.configure(
+                text=(toast or
+                      f"地址 {self.service.api.base_url}/   ·   PID {pid}   ·   引擎 {engine}"),
+                fg=theme.OK if toast else theme.MUTED,
+            )
+            active = status in ("running", "external")
+            self.btn_open.configure(state="normal" if active else "disabled")
+            if active:
+                text, variant = "停止服务", "danger"
+            elif status == "starting":
+                text, variant = "取消启动", "danger"
+            else:
+                text, variant = "启动服务", "secondary"
+            self.btn_toggle.configure(text=text, variant=variant, state="normal")
         if status != self._last_status:
             self._last_status = status
             for page in self.pages.values():
                 page.on_service_change()
 
+    def _check_service_compat(self, health: dict, status: str) -> None:
+        """Log once when the attached service is older/newer than this client."""
+        if status not in ("running", "external") or not isinstance(health, dict) or not health:
+            return
+        server_version = str(health.get("version") or "")
+        if not server_version:
+            if "no-version" not in self._version_warned:
+                self._version_warned.add("no-version")
+                self.service.append_log(
+                    "[client] 所连接的服务未提供版本信息，可能版本较旧；如功能异常请重启服务。"
+                )
+        elif server_version != CLIENT_VERSION and server_version not in self._version_warned:
+            self._version_warned.add(server_version)
+            self.service.append_log(
+                f"[client] 服务端版本 {server_version} 与客户端 {CLIENT_VERSION} 不一致，"
+                "建议重启服务以保持一致。"
+            )
+        capabilities = health.get("capabilities")
+        if isinstance(capabilities, list) and "diagnostics" not in capabilities:
+            if "caps" not in self._version_warned:
+                self._version_warned.add("caps")
+                self.service.append_log("[client] 所连接的服务缺少诊断接口，请重启服务后再试。")
+
+    def show_toast(self, message: str, ms: int = 2600) -> None:
+        """Non-modal success/status feedback shown briefly in the status bar."""
+        if self._closing:
+            return
+        self._toast_text = f"✓ {message}"
+        self._toast_until = time.monotonic() + ms / 1000.0
+        self._sync_status()
+        self.after(int(ms) + 50, self._clear_toast)
+
+    def _clear_toast(self) -> None:
+        if self._closing:
+            return
+        self._toast_text = ""
+        self._toast_until = 0.0
+        self._last_sig = None
+        self._sync_status()
+
     def _tick(self) -> None:
         if self._closing:
             return
-        self._sync_status()
+        self.refresh_status()
         for page in self.pages.values():
             page.on_tick()
-        self.after(800, self._tick)
+        self.after(self._tick_delay(), self._tick)
+
+    def _tick_delay(self) -> int:
+        """Poll briskly while a service is starting, lazily when idle/minimized."""
+        try:
+            minimized = self.state() == "iconic"
+        except Exception:
+            minimized = False
+        if minimized:
+            return 5000
+        status = self.service.status
+        if status == "starting":
+            return 400
+        if status in ("running", "external"):
+            return 1500
+        return 2000
 
     def on_close(self) -> None:
         if self._closing:
             return
+        svc = self.service
+        running = svc.status in ("running", "external", "starting")
+        will_stop = svc.owned or (svc.status == "external" and self.config.stop_external_on_close)
+        if running and will_stop:
+            if not widgets.confirm(
+                    self, "服务仍在运行，关闭控制台将停止该服务并关闭对弈窗口。确定关闭吗？"):
+                return
         self._closing = True
-        self.statusbar.configure(text="正在停止服务并保存配置…")
-        self.update_idletasks()
         try:
-            self.service.shutdown()
+            self.protocol("WM_DELETE_WINDOW", lambda: None)
         except Exception:
             pass
+        self.statusbar.configure(text="正在停止服务并保存配置…")
+        self.update_idletasks()
         try:
             self.config_store.save(self.config)
         except Exception:
             pass
-        self._lock.release()
-        self.destroy()
+        self.after(15000, self._force_close)
+        self.run_async(svc.shutdown, on_done=lambda _: self._finish_close(),
+                       on_error=lambda _e: self._finish_close(), key="shutdown")
+
+    def _finish_close(self) -> None:
+        if self._closed_ui:
+            return
+        self._closed_ui = True
+        try:
+            self.runner.close()
+        except Exception:
+            pass
+        try:
+            self._lock.release()
+        except Exception:
+            pass
+        try:
+            self.destroy()
+        except Exception:
+            pass
+
+    def _force_close(self) -> None:
+        if not self._closed_ui:
+            self._finish_close()
