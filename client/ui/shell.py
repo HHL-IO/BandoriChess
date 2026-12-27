@@ -15,16 +15,18 @@ from client.ui import widgets
 from client.ui.pages import Page
 from client.ui.pages.data_page import DataPage
 from client.ui.pages.diagnostics_page import DiagnosticsPage
+from client.ui.pages.history_page import HistoryPage
 from client.ui.pages.service_page import ServicePage
 from client.ui.pages.settings_page import SettingsPage
 
 theme.enable_dpi_awareness()
 
-TAB_KEYS = ("service", "settings", "data", "diagnostics")
-LEGACY_TABS = {"服务": "service", "参数配置": "settings",
+TAB_KEYS = ("service", "history", "settings", "data", "diagnostics")
+LEGACY_TABS = {"服务": "service", "棋局记录": "history", "参数配置": "settings",
                "数据检查": "data", "诊断": "diagnostics"}
 NAV_ITEMS = (
     ("service", "◉", "服务总览", ServicePage),
+    ("history", "♜", "棋局记录", HistoryPage),
     ("settings", "⚙", "参数配置", SettingsPage),
     ("data", "▦", "数据检查", DataPage),
     ("diagnostics", "✦", "诊断报告", DiagnosticsPage),
@@ -166,6 +168,9 @@ class ControlPanel(tk.Tk):
         self.btn_toggle = widgets.Button(actions, "启动服务", variant="secondary",
                                          command=self._toggle_service)
         self.btn_toggle.pack(side="left", padx=(0, theme.s(8)))
+        self.btn_refresh_game = widgets.Button(actions, "刷新对弈", variant="secondary",
+                                               command=self.refresh_game_window)
+        self.btn_refresh_game.pack(side="left", padx=(0, theme.s(8)))
         self.btn_open = widgets.Button(actions, "进入对弈  ↗", variant="primary",
                                        command=self.open_browser)
         self.btn_open.pack(side="left")
@@ -293,6 +298,18 @@ class ControlPanel(tk.Tk):
         except Exception as exc:  # noqa: BLE001 - surfaced in-app
             widgets.error(self, f"无法打开系统浏览器：{exc}")
 
+    def refresh_game_window(self) -> None:
+        """Close and reopen the WebView2 window so it reloads the latest state."""
+        if self.service.status not in ("running", "external"):
+            widgets.error(self, "服务未运行，无法刷新对弈窗口")
+            return
+        try:
+            self.service.close_viewer()
+        except Exception:
+            pass
+        self.open_browser()
+        self.show_toast("已刷新对弈窗口")
+
     def _toggle_service(self) -> None:
         if self.service.starting or self.service.status in ("running", "external", "starting"):
             self._stop_service()
@@ -367,6 +384,7 @@ class ControlPanel(tk.Tk):
             )
             active = status in ("running", "external")
             self.btn_open.configure(state="normal" if active else "disabled")
+            self.btn_refresh_game.configure(state="normal" if active else "disabled")
             if active:
                 text, variant = "停止服务", "danger"
             elif status == "starting":
@@ -402,11 +420,11 @@ class ControlPanel(tk.Tk):
                 self._version_warned.add("caps")
                 self.service.append_log("[client] 所连接的服务缺少诊断接口，请重启服务后再试。")
 
-    def show_toast(self, message: str, ms: int = 2600) -> None:
+    def show_toast(self, message: str, ms: int = 2600, mark: str = "✓") -> None:
         """Non-modal success/status feedback shown briefly in the status bar."""
         if self._closing:
             return
-        self._toast_text = f"✓ {message}"
+        self._toast_text = f"{mark} {message}".strip()
         self._toast_until = time.monotonic() + ms / 1000.0
         self._sync_status()
         self.after(int(ms) + 50, self._clear_toast)
@@ -450,7 +468,9 @@ class ControlPanel(tk.Tk):
         will_stop = svc.owned or (svc.status == "external" and self.config.stop_external_on_close)
         if running and will_stop:
             if not widgets.confirm(
-                    self, "服务仍在运行，关闭控制台将停止该服务并关闭对弈窗口。确定关闭吗？"):
+                    self, "服务仍在运行，关闭控制台将停止该服务并关闭对弈窗口。\n"
+                          "未完成的对局会保留续盘快照，下次启动可继续；"
+                          "如需收入历史，请先在「棋局记录」里保存当前对局。\n确定关闭吗？"):
                 return
         self._closing = True
         try:

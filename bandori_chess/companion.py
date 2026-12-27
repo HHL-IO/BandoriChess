@@ -608,7 +608,11 @@ class Companion:
                 if event_key in ("greeting", "user_win")
                 else None
             )
-            if event_key == "opening_coach":
+            if event_key == "fork":
+                clean_base = "好呀，那我们就从这个局面接着往下走吧。"
+                action = "smile"
+                extra = "（从这里重新开始，看看这次会走出怎样不一样的局面呢～）"
+            elif event_key == "opening_coach":
                 tip = str(board_ctx.get("opening_tip") or "")
                 clean_base = tip or "刚才这一步离开了我常下的主变谱着哦，不过这样自由发挥也很有意思！"
                 action = "thinking"

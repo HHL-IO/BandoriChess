@@ -7,11 +7,13 @@ FILES = {
     "": ".gitignore LICENSE README.md requirements.txt start.bat start_client.vbs play.py",
     ".github/workflows": "ci.yml",
     "client": (
-        "__init__.py __main__.py api.py browser.py config.py diagnostics.py main.py "
+        "__init__.py __main__.py api.py board_preview.py browser.py config.py diagnostics.py main.py "
         "lock.py paths.py payloads.py runner.py service.py theme.py webview.py"
     ),
     "client/ui": "__init__.py shell.py widgets.py",
-    "client/ui/pages": "__init__.py data_page.py diagnostics_page.py service_page.py settings_page.py",
+    "client/ui/pages": (
+        "__init__.py data_page.py diagnostics_page.py history_page.py service_page.py settings_page.py"
+    ),
     "bandori_chess": (
         "__init__.py companion.py game_session.py llm_api_compat.py llm_thinking.py "
         "local_voice.py openings.py personas.py relationship.py review_engine.py server.py settings.py table_mood.py tts.py web_models.py"
@@ -19,7 +21,8 @@ FILES = {
     "bandori_chess/static": "app.js index.html pieces.js styles.css web_actor.js",
     "docs": "arena-live.png banner.svg review-panel.png",
     "tests": (
-        "test_chess.py test_client.py test_client_diagnostics.py test_client_lock.py "
+        "test_archive_history.py test_board_preview.py test_chess.py test_client.py "
+        "test_client_diagnostics.py test_client_lock.py "
         "test_client_runner.py test_client_service.py test_client_ui_smoke.py "
         "test_client_webview.py test_warmup.py"
     ),

@@ -6,8 +6,8 @@ PyInstaller EXE needs no extra GUI toolkit or image library.
 from __future__ import annotations
 
 from tkinter import messagebox, ttk
-from tkinter import (BooleanVar, Canvas, DoubleVar, Entry, Frame, Menu, StringVar,
-                     Text, Toplevel)
+from tkinter import (BooleanVar, Canvas, DoubleVar, Entry, Frame, Listbox, Menu,
+                     StringVar, Text, Toplevel)
 from typing import Any, Callable
 
 from client import theme
@@ -749,8 +749,8 @@ class ScrollableFrame(Frame):
     def bind_wheel_to_children(self) -> None:
         """Route wheel events over nested widgets to this scroll container."""
         for widget in self._walk(self.body):
-            # Tables and text boxes keep their own wheel scrolling.
-            if isinstance(widget, (ttk.Treeview, Text)):
+            # Tables, lists and text boxes keep their own wheel scrolling.
+            if isinstance(widget, (ttk.Treeview, Text, Listbox)):
                 continue
             widget.bind("<MouseWheel>", self._on_wheel, add="+")
             widget.bind("<Button-4>", lambda _e: self._scroll_units(-3), add="+")
@@ -763,7 +763,8 @@ class ScrollableFrame(Frame):
             yield from ScrollableFrame._walk(child)
 
 
-def _dialog(master, title: str, message: str, *, confirm: bool = False) -> bool:
+def _dialog(master, title: str, message: str, *, confirm: bool = False,
+            ok_label: str = "") -> bool:
     """Rounded in-app modal dialog with keyboard support; falls back to messagebox."""
     try:
         win = Toplevel(master)
@@ -798,7 +799,7 @@ def _dialog(master, title: str, message: str, *, confirm: bool = False) -> bool:
                 pass
             win.destroy()
 
-        ok_button = Button(bar, "确定" if confirm else "知道了", variant="primary",
+        ok_button = Button(bar, ok_label or ("确定" if confirm else "知道了"), variant="primary",
                            command=lambda: close(True))
         if confirm:
             Button(bar, "取消", variant="ghost", command=lambda: close(False)
@@ -846,17 +847,113 @@ def error(master, message: str) -> None:
     _dialog(master, "操作失败", message)
 
 
-def confirm(master, message: str) -> bool:
-    return _dialog(master, "请确认", message, confirm=True)
+def confirm(master, message: str, ok_label: str = "确定") -> bool:
+    return _dialog(master, "请确认", message, confirm=True, ok_label=ok_label)
 
 
-def notify(master, message: str) -> None:
+def _choice_dialog(master, title: str, message: str,
+                   options: list[tuple[str, str, str]]) -> str:
+    """Modal dialog with several choices; closing/Esc returns an empty string."""
+    try:
+        win = Toplevel(master)
+        win.withdraw()
+        win.overrideredirect(True)
+        win.configure(bg=theme.BG)
+        win.resizable(False, False)
+        try:
+            win.transient(master.winfo_toplevel())
+        except Exception:
+            pass
+        card = Card(win, pad=22, radius=16, bg=theme.SURFACE, border=theme.LINE)
+        card.pack(padx=1, pady=1)
+        card.canvas.configure(bg=theme.BG)
+        from tkinter import Label
+        body = card.body
+        body.columnconfigure(0, weight=1)
+        Label(body, text=title, bg=theme.SURFACE, fg=theme.TEXT,
+              font=theme.font(13, True), anchor="w").grid(row=0, column=0, sticky="w")
+        Label(body, text=message, bg=theme.SURFACE, fg=theme.TEXT_SOFT,
+              font=theme.font(10), wraplength=theme.s(440), justify="left", anchor="w"
+              ).grid(row=1, column=0, sticky="w", pady=(theme.s(12), theme.s(20)))
+        result = {"value": ""}
+        bar = Frame(body, bg=theme.SURFACE, bd=0)
+        bar.grid(row=2, column=0, sticky="e")
+
+        def close(value: str):
+            result["value"] = value
+            try:
+                win.grab_release()
+            except Exception:
+                pass
+            win.destroy()
+
+        primary = None
+        for value, label, variant in reversed(options):
+            btn = Button(bar, label, variant=variant, command=lambda v=value: close(v))
+            btn.pack(side="right", padx=(8, 0))
+            if value == options[0][0]:
+                primary = btn
+        win.bind("<Escape>", lambda _e: close(""))
+        win.protocol("WM_DELETE_WINDOW", lambda: close(""))
+        if primary is not None:
+            win.bind("<Return>", lambda _e: close(options[0][0]))
+            win.bind("<KP_Enter>", lambda _e: close(options[0][0]))
+
+        win.update_idletasks()
+        w = win.winfo_reqwidth()
+        h = win.winfo_reqheight()
+        try:
+            top = master.winfo_toplevel()
+            x = top.winfo_rootx() + max(0, (top.winfo_width() - w) // 2)
+            y = top.winfo_rooty() + max(0, (top.winfo_height() - h) // 2)
+        except Exception:
+            x, y = 120, 120
+        win.geometry(f"{w}x{h}+{x}+{y}")
+        win.deiconify()
+        win.lift()
+        try:
+            win.attributes("-topmost", True)
+        except Exception:
+            pass
+        win.grab_set()
+        if primary is not None:
+            try:
+                primary.focus_set()
+            except Exception:
+                pass
+        win.focus_force()
+        master.wait_window(win)
+        return result["value"]
+    except Exception:
+        return ""
+
+
+def save_unfinished_dialog(master) -> str:
+    """Ask what to do with an unfinished game before replacing it.
+
+    Returns "save", "discard" or "cancel".
+    """
+    choice = _choice_dialog(
+        master,
+        "当前对局尚未完成",
+        "是否将当前对局保存为『中途对局』后再切换？\n"
+        "保存后可在「棋局记录」中找回，并从任意一手重新开始（原记录保留）。",
+        [
+            ("save", "保存并继续", "primary"),
+            ("discard", "不保存并继续", "secondary"),
+            ("cancel", "取消", "ghost"),
+        ],
+    )
+    return choice if choice in ("save", "discard", "cancel") else "cancel"
+
+
+def notify(master, message: str, mark: str = "✓") -> None:
     """Non-modal success feedback: status-bar toast when available, else a dialog."""
     try:
         top = master.winfo_toplevel()
         toast = getattr(top, "show_toast", None)
         if callable(toast):
-            toast(str(message))
+            toast(str(message), mark=mark)
             return
     except Exception:
         pass

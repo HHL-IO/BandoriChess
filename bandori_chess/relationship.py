@@ -62,6 +62,17 @@ _ACTION_MOOD = {
     "sleep": "tired",
 }
 
+# Columns added after the original match_history schema.  Existing local
+# databases are upgraded in place with ALTER TABLE so history survives updates.
+MATCH_EXTRA_COLUMNS: dict[str, str] = {
+    "moves_json": "TEXT DEFAULT '[]'",
+    "forked_from": "TEXT DEFAULT ''",
+    "source_ply": "INTEGER DEFAULT 0",
+    "time_control": "TEXT DEFAULT ''",
+    "custom_elo": "INTEGER",
+    "costume": "TEXT DEFAULT ''",
+}
+
 
 def affection_label(value: int) -> str:
     if value >= 85:
@@ -170,6 +181,10 @@ class Relationships:
                 user_color TEXT, elo INTEGER, opening_name TEXT, result TEXT, winner TEXT,
                 reason_zh TEXT, plies INTEGER, accuracy REAL, start_fen TEXT, pgn TEXT,
                 mistakes_json TEXT)""")
+            existing = {row[1] for row in db.execute("PRAGMA table_info(match_history)")}
+            for name, ddl in MATCH_EXTRA_COLUMNS.items():
+                if name not in existing:
+                    db.execute(f"ALTER TABLE match_history ADD COLUMN {name} {ddl}")
             db.execute("""CREATE TABLE IF NOT EXISTS wardrobe_prefs (
                 character TEXT PRIMARY KEY, costume TEXT DEFAULT '', random_costume INTEGER DEFAULT 0)""")
 
@@ -221,12 +236,16 @@ class Relationships:
                         if old.get("solved_san"):
                             m["solved_san"] = old["solved_san"]
             mistakes_raw = json.dumps(incoming_mistakes, ensure_ascii=False)
+            moves_raw = json.dumps(list(entry.get("moves") or []), ensure_ascii=False)
+            raw_custom_elo = entry.get("custom_elo")
+            custom_elo = int(raw_custom_elo) if raw_custom_elo else None
             db.execute(
                 """INSERT OR REPLACE INTO match_history (
                     match_key, played_at, character, display_name, user_color, elo,
                     opening_name, result, winner, reason_zh, plies, accuracy,
-                    start_fen, pgn, mistakes_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    start_fen, pgn, mistakes_json, moves_json, forked_from, source_ply,
+                    time_control, custom_elo, costume
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     match_key,
                     str(entry.get("played_at") or ""),
@@ -243,6 +262,12 @@ class Relationships:
                     str(entry.get("start_fen") or ""),
                     str(entry.get("pgn") or ""),
                     mistakes_raw,
+                    moves_raw,
+                    str(entry.get("forked_from") or ""),
+                    int(entry.get("source_ply") or 0),
+                    str(entry.get("time_control") or ""),
+                    custom_elo,
+                    str(entry.get("costume") or ""),
                 ),
             )
             db.execute(
@@ -289,6 +314,10 @@ class Relationships:
             item["mistakes"] = json.loads(item.pop("mistakes_json", "[]") or "[]")
         except ValueError:
             item["mistakes"] = []
+        try:
+            item["moves"] = json.loads(item.pop("moves_json", "[]") or "[]")
+        except ValueError:
+            item["moves"] = []
         return item
 
     def list_archive(self, limit: int = 25) -> dict:
@@ -297,7 +326,8 @@ class Relationships:
             db.row_factory = sqlite3.Row
             rows = db.execute(
                 """SELECT match_key, played_at, character, display_name, user_color, elo,
-                          opening_name, result, winner, reason_zh, plies, accuracy, mistakes_json
+                          opening_name, result, winner, reason_zh, plies, accuracy, mistakes_json,
+                          forked_from, source_ply, time_control, custom_elo, costume
                    FROM match_history ORDER BY rowid DESC LIMIT ?""",
                 (lim,),
             ).fetchall()
@@ -373,6 +403,12 @@ class Relationships:
         last_match: dict | None = None
 
         for r in rows:
+            winner = str(r.get("winner") or "")
+            res = str(r.get("result") or "*")
+            # Parked/unfinished games ("中途对局") stay visible in the history
+            # archive but must not skew win rates, best accuracy or last_match.
+            if winner not in ("white", "black", "draw") and res not in ("1-0", "0-1", "1/2-1/2"):
+                continue
             acc = r.get("accuracy")
             if acc is not None:
                 val = round(float(acc), 1)
@@ -381,10 +417,6 @@ class Relationships:
             if op and not op.startswith("---"):
                 openings[op] += 1
 
-            winner = str(r.get("winner") or "")
-            res = str(r.get("result") or "*")
-            if winner not in ("white", "black", "draw") and res not in ("1-0", "0-1", "1/2-1/2"):
-                continue
             u_col = str(r.get("user_color") or "white")
             if winner == "draw" or res == "1/2-1/2":
                 outcome = "draw"

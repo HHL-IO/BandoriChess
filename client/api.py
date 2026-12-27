@@ -5,6 +5,7 @@ from http.client import HTTPException
 import json
 from typing import Any
 from urllib.error import HTTPError, URLError
+from urllib.parse import quote
 from urllib.request import ProxyHandler, Request, build_opener
 
 
@@ -88,8 +89,31 @@ class ChessApi:
     def get_characters(self) -> dict[str, Any]:
         return self.request("GET", "/api/characters")
 
-    def get_archive(self) -> dict[str, Any]:
-        return self.request("GET", "/api/archive")
+    def get_archive(self, limit: int | None = None) -> dict[str, Any]:
+        path = "/api/archive"
+        if limit is not None:
+            path += f"?limit={int(limit)}"
+        return self.request("GET", path)
+
+    def get_archive_detail(self, match_key: str) -> dict[str, Any]:
+        return self.request("GET", "/api/archive/detail?match_key=" + quote(str(match_key or "")))
+
+    def park_current(self) -> dict[str, Any]:
+        return self.request("POST", "/api/archive/park_current", {})
+
+    def fork_archive(self, match_key: str, ply: int, *,
+                     save_current: bool = False) -> dict[str, Any]:
+        return self.request("POST", "/api/archive/fork", {
+            "match_key": str(match_key or ""),
+            "ply": int(ply),
+            "save_current": bool(save_current),
+        })
+
+    def load_archive(self, match_key: str, *, save_current: bool = False) -> dict[str, Any]:
+        return self.request("POST", "/api/archive/load", {
+            "match_key": str(match_key or ""),
+            "save_current": bool(save_current),
+        })
 
     def get_review_status(self) -> dict[str, Any]:
         return self.request("GET", "/api/game/review_status")

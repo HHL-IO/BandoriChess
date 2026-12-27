@@ -1,4 +1,4 @@
-"""Read-only data inspection: current game, characters, archive and runtime."""
+"""Read-only data inspection: current game, characters and runtime."""
 from __future__ import annotations
 
 from datetime import datetime
@@ -141,8 +141,6 @@ class DataPage(Page):
         self._cache: dict[str, dict] = {}
         self._cache_at: dict[str, float] = {}
         self._characters: list[dict] = []
-        self._archive: dict = {}
-        self._mistake_map: dict[str, dict] = {}
 
         bar = Frame(self, bg=theme.BG, bd=0)
         bar.grid(row=0, column=0, sticky="ew", pady=(0, 10))
@@ -155,7 +153,7 @@ class DataPage(Page):
 
         self.segment = Segmented(self, [
             ("game", "当前对局"), ("characters", "棋手与关系"),
-            ("archive", "历史与错题"), ("runtime", "资源与缓存"),
+            ("runtime", "资源与缓存"),
         ], self._show_tab)
         self.segment.grid(row=1, column=0, sticky="w", pady=(0, 10))
 
@@ -170,7 +168,6 @@ class DataPage(Page):
         self._tab_frames: dict[str, Frame] = {}
         self._build_game_tab()
         self._build_characters_tab()
-        self._build_archive_tab()
         self._build_runtime_tab()
         self._show_tab("game")
         scroll.bind_wheel_to_children()
@@ -220,30 +217,6 @@ class DataPage(Page):
         ], height=12)
         frame.grid(row=1, column=0, sticky="nsew", padx=18, pady=(0, 16))
 
-    def _build_archive_tab(self):
-        tab = self._make_tab("archive")
-        tab.rowconfigure(0, weight=1)
-        tab.rowconfigure(1, weight=1)
-        m_frame, self.match_tree = _make_tree(tab, [
-            ("played_at", "时间", 110), ("character", "棋手", 100),
-            ("color", "执色", 55), ("result", "结果", 80), ("plies", "步数", 55),
-            ("accuracy", "准确度", 70), ("opening", "开局", 150),
-            ("mistakes", "错题/攻克", 85),
-        ], height=7)
-        m_frame.grid(row=0, column=0, sticky="nsew", padx=18, pady=(14, 6))
-        e_frame, self.mistake_tree = _make_tree(tab, [
-            ("played_at", "时间", 110), ("character", "棋手", 100),
-            ("ply", "手数", 55), ("label", "类型", 90), ("san", "实战", 80),
-            ("best", "引擎首选", 90), ("solved", "已攻克", 65),
-        ], height=7)
-        e_frame.grid(row=1, column=0, sticky="nsew", padx=18, pady=(6, 6))
-        self.mistake_tree.bind("<<TreeviewSelect>>", self._mistake_selected)
-        self.mistake_detail = Label(
-            tab, text="点选一条错题查看详情。", bg=theme.SURFACE, fg=theme.MUTED,
-            font=theme.font(9), anchor="w", justify="left",
-        )
-        self.mistake_detail.grid(row=2, column=0, sticky="ew", padx=18, pady=(0, 12))
-
     def _build_runtime_tab(self):
         tab = self._make_tab("runtime")
         grid = Frame(tab, bg=theme.SURFACE, bd=0)
@@ -284,8 +257,6 @@ class DataPage(Page):
                 return api.get_state()
             if tab == "characters":
                 return api.get_characters()
-            if tab == "archive":
-                return api.get_archive()
             if tab == "runtime":
                 return api.get_diagnostics()
             return {}
@@ -319,8 +290,6 @@ class DataPage(Page):
         elif tab == "characters":
             self._characters = data.get("characters", []) or []
             self._fill_characters()
-        elif tab == "archive":
-            self._fill_archive(data)
         elif tab == "runtime":
             self._apply_runtime(data)
 
@@ -339,9 +308,6 @@ class DataPage(Page):
             label.configure(text="服务未运行")
         self._characters = []
         self._fill_characters()
-        self._archive = {}
-        self._fill_archive({})
-        self.mistake_detail.configure(text="服务未运行时无法读取历史与错题。")
         for label in self.runtime_labels.values():
             label.configure(text="服务未运行")
 
@@ -396,44 +362,6 @@ class DataPage(Page):
         rows.sort(key=lambda x: x[0])
         for _, values in rows:
             self.char_tree.insert("", "end", values=values)
-
-    def _fill_archive(self, archive: dict) -> None:
-        for tree in (self.match_tree, self.mistake_tree):
-            for item in tree.get_children():
-                tree.delete(item)
-        self._mistake_map.clear()
-        for m in archive.get("matches", []) or []:
-            self.match_tree.insert("", "end", values=(
-                _fmt_played(m.get("played_at")), m.get("display_name") or m.get("character"),
-                {"white": "白方", "black": "黑方"}.get(str(m.get("user_color")), m.get("user_color")),
-                m.get("result"), m.get("plies"),
-                m.get("accuracy"), m.get("opening_name"),
-                f"{m.get('mistake_count', 0)} / {m.get('solved_count', 0)}",
-            ))
-        for idx, m in enumerate(archive.get("mistakes", []) or []):
-            iid = f"m{idx}"
-            self._mistake_map[iid] = m
-            self.mistake_tree.insert("", "end", iid=iid, values=(
-                _fmt_played(m.get("played_at")), m.get("display_name") or m.get("character"),
-                m.get("ply"), m.get("label_zh") or m.get("classification"),
-                m.get("san"), m.get("best_move_san"),
-                "是" if m.get("solved") else "否",
-            ))
-        self.mistake_detail.configure(text="点选一条错题查看详情。")
-
-    def _mistake_selected(self, _event=None) -> None:
-        selection = self.mistake_tree.selection()
-        m = self._mistake_map.get(selection[0]) if selection else None
-        if not m:
-            return
-        label = m.get("label_zh") or m.get("classification") or "失误"
-        status = "已攻克" if m.get("solved") else "待攻克"
-        detail = (
-            f"{_fmt_played(m.get('played_at'))} · {m.get('display_name') or m.get('character')} · "
-            f"第 {m.get('ply')} 手【{label}】：实战 {m.get('san')}，引擎首选 {m.get('best_move_san') or '—'}"
-            f"（{status}）"
-        )
-        self.mistake_detail.configure(text=detail)
 
     def _apply_runtime(self, diag: dict) -> None:
         rt = diag.get("runtime", {}) or {}

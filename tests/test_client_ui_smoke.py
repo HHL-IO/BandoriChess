@@ -61,7 +61,7 @@ class ControlPanelSmokeTests(unittest.TestCase):
             app.withdraw()
             try:
                 self._pump(app, 0.8)
-                for key in ("service", "settings", "data", "diagnostics"):
+                for key in ("service", "history", "settings", "data", "diagnostics"):
                     app.select_tab(key)
                     self._pump(app, 0.2)
 
@@ -88,7 +88,7 @@ class ControlPanelSmokeTests(unittest.TestCase):
                 self.assertIn("对弈窗口", report)
 
                 # Each content-heavy page is wrapped in a working scroll container.
-                for page in (service, settings, data):
+                for page in (service, app.pages["history"], settings, data):
                     scroll = self._scroll(page)
                     self.assertIsNotNone(scroll, f"{page.title} has no scroll container")
                     app.update()

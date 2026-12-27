@@ -365,6 +365,16 @@ def get_advanced_settings(app: BandoriChessApp) -> dict[str, Any]:
     }
 
 
+def _park_current_if_requested(app: BandoriChessApp, body: dict[str, Any]) -> bool:
+    """Persist an unfinished game before a session-replacing API call."""
+    if body.get("save_current") is not True:
+        return False
+    try:
+        return bool(app.session.park_current_unfinished())
+    except Exception:
+        return False
+
+
 def save_advanced_settings(app: BandoriChessApp, payload: dict[str, Any]) -> dict[str, Any]:
     cfg = ConfigManager(app.config_path).load()
     if "engine_stockfish_path" in payload:
@@ -544,8 +554,22 @@ def create_http_server(
                     return
 
                 if path == "/api/archive":
-                    archive = app.bridge.relationships.list_archive()
+                    try:
+                        limit = int((query.get("limit") or ["25"])[0])
+                    except (TypeError, ValueError):
+                        limit = 25
+                    archive = app.bridge.relationships.list_archive(limit=limit)
                     self._send_json({"ok": True, **archive})
+                    return
+
+                if path == "/api/archive/detail":
+                    match_key = (query.get("match_key") or [""])[0]
+                    try:
+                        detail = app.session.get_archive_detail(match_key)
+                    except ValueError as exc:
+                        self._send_json({"ok": False, "error": str(exc)}, status=404)
+                        return
+                    self._send_json({"ok": True, **detail})
                     return
 
                 if path == "/api/game/review_status":
@@ -602,6 +626,7 @@ def create_http_server(
 
                 if path == "/api/game/new":
                     app.local_voice.cancel()
+                    _park_current_if_requested(app, body)
                     state = app.session.new_game(
                         character=str(body.get("character") or app.session.character),
                         costume=str(body.get("costume") or ""),
@@ -702,12 +727,33 @@ def create_http_server(
 
                 if path == "/api/game/import_pgn":
                     app.local_voice.cancel()
+                    _park_current_if_requested(app, body)
                     state = app.session.import_pgn_or_fen(str(body.get("pgn") or ""))
+                    self._send_json({"ok": True, "state": state})
+                    return
+
+                if path == "/api/archive/park_current":
+                    saved = app.session.park_current_unfinished()
+                    self._send_json({
+                        "ok": True,
+                        "saved": bool(saved),
+                        "state": app.session.serialize_state(),
+                    })
+                    return
+
+                if path == "/api/archive/fork":
+                    app.local_voice.cancel()
+                    _park_current_if_requested(app, body)
+                    state = app.session.fork_archived_match(
+                        str(body.get("match_key") or ""),
+                        int(body.get("ply") or 0),
+                    )
                     self._send_json({"ok": True, "state": state})
                     return
 
                 if path == "/api/archive/drill":
                     app.local_voice.cancel()
+                    _park_current_if_requested(app, body)
                     state = app.session.drill_mistake(
                         str(body.get("match_key") or ""),
                         int(body.get("ply") or 1),
@@ -717,6 +763,7 @@ def create_http_server(
 
                 if path == "/api/archive/drill_next":
                     app.local_voice.cancel()
+                    _park_current_if_requested(app, body)
                     raw_ply = body.get("exclude_ply")
                     res = app.session.drill_next_mistake(
                         exclude_match_key=str(body.get("exclude_match_key") or ""),
@@ -727,6 +774,7 @@ def create_http_server(
 
                 if path == "/api/archive/load":
                     app.local_voice.cancel()
+                    _park_current_if_requested(app, body)
                     state = app.session.load_archived_match(str(body.get("match_key") or ""))
                     self._send_json({"ok": True, "state": state})
                     return

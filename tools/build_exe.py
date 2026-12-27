@@ -62,8 +62,8 @@ def build_game_viewer() -> Path:
 
 VERSION_FILE_CONTENT = """VSVersionInfo(
   ffi=FixedFileInfo(
-    filevers=(2, 1, 0, 0),
-    prodvers=(2, 1, 0, 0),
+    filevers=(2, 2, 0, 0),
+    prodvers=(2, 2, 0, 0),
     mask=0x3f,
     flags=0x0,
     OS=0x40004,
@@ -75,11 +75,11 @@ VERSION_FILE_CONTENT = """VSVersionInfo(
     StringFileInfo([StringTable('040904b0', [
       StringStruct('CompanyName', 'Bandori Chess'),
       StringStruct('FileDescription', 'Bandori Chess Console'),
-      StringStruct('FileVersion', '2.1.0.0'),
+      StringStruct('FileVersion', '2.2.0.0'),
       StringStruct('InternalName', 'BandoriChessConsole'),
       StringStruct('OriginalFilename', 'BandoriChessConsole.exe'),
       StringStruct('ProductName', 'Bandori Chess Console'),
-      StringStruct('ProductVersion', '2.1.0.0'),
+      StringStruct('ProductVersion', '2.2.0.0'),
     ])]),
     VarFileInfo([VarStruct('Translation', [1033, 1200])])
   ]

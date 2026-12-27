@@ -239,6 +239,33 @@
     });
   }
 
+  /** True while the active board holds an unfinished, normal game. */
+  function hasUnfinishedGame() {
+    const s = App.state;
+    return !!(s && (s.moves || []).length > 0 && !s.outcome?.over && !s.drill && !s.archive_view);
+  }
+
+  /**
+   * Ask before replacing the active session. Returns null when the user
+   * cancels; otherwise `{ saveCurrent }` tells the request whether to keep
+   * the unfinished game as an interrupted record.
+   */
+  async function confirmUnfinishedSwitch() {
+    if (!hasUnfinishedGame()) return { saveCurrent: false };
+    const save = await confirmDialog(
+      "当前对局尚未完成",
+      "是否将当前对局保存为『中途对局』后再继续？保存后可在『棋局记录』里找到它，并可从任意一手重新开始。",
+      "保存并继续",
+    );
+    if (save) return { saveCurrent: true };
+    const discard = await confirmDialog(
+      "不保存当前对局？",
+      "当前对局不会进入历史记录，确定要继续吗？",
+      "不保存并继续",
+    );
+    return discard ? { saveCurrent: false } : null;
+  }
+
   /** Runs `fn` with a button locked + optional busy label. */
   async function withButton(btn, busyLabel, fn) {
     if (!btn) return fn();
@@ -2269,11 +2296,14 @@
     if (!guardIdle()) return;
     await withButton(btn, "…", async () => {
       try {
+        const leave = await confirmUnfinishedSwitch();
+        if (!leave) return;
         interruptTurn();
         const cur = App.state?.drill || {};
         const res = await apiPost("/api/archive/drill_next", {
           exclude_match_key: cur.match_key || "",
           exclude_ply: typeof cur.ply === "number" ? cur.ply : -1,
+          save_current: leave.saveCurrent,
         });
         if (res.done) {
           toast("🎉 所有收录的错题都已攻克啦！", "success");
@@ -2296,8 +2326,12 @@
     if (!guardIdle()) return;
     await withButton(btn, "…", async () => {
       try {
+        const leave = await confirmUnfinishedSwitch();
+        if (!leave) return;
         interruptTurn();
-        const res = await apiPost("/api/archive/drill", { match_key: matchKey, ply });
+        const res = await apiPost("/api/archive/drill", {
+          match_key: matchKey, ply, save_current: leave.saveCurrent,
+        });
         App.gameSeq++;
         $("gameOverBanner").classList.add("hidden");
         applyState(res.state, { autoFlip: true, resetClock: true, snapToEnd: true });
@@ -2314,8 +2348,12 @@
     if (!guardIdle()) return;
     await withButton(btn, "…", async () => {
       try {
+        const leave = await confirmUnfinishedSwitch();
+        if (!leave) return;
         interruptTurn();
-        const res = await apiPost("/api/archive/load", { match_key: matchKey });
+        const res = await apiPost("/api/archive/load", {
+          match_key: matchKey, save_current: leave.saveCurrent,
+        });
         App.gameSeq++;
         applyState(res.state, { autoFlip: true, resetClock: true, snapToEnd: true });
         switchSidebarTab("review");
@@ -2669,10 +2707,12 @@
   }
 
   async function startNewGame(body) {
+    const leave = await confirmUnfinishedSwitch();
+    if (!leave) return false;
     const localModel = body.costume?.startsWith("local:") ? body.costume : "";
     if (localModel) body.costume = "";
     interruptTurn();
-    const res = await apiPost("/api/game/new", body);
+    const res = await apiPost("/api/game/new", { ...body, save_current: leave.saveCurrent });
     const catEntry = App.catalogChars.find((x) => x.character === res.state.character);
     if (catEntry && !localModel) {
       catEntry.record = catEntry.record || {};
@@ -2707,6 +2747,7 @@
     prewarmVoice();
     if (res.state.has_pending_commentary) triggerAsyncCommentary();
     if (aiOpened) await animateOpeningMoveIfAny();
+    return true;
   }
 
   // ── LLM settings ───────────────────────────────────────────────────────
@@ -3168,7 +3209,11 @@
       $("newGameModal").classList.add("hidden");
       withButton(btn, null, async () => {
         try {
-          await startNewGame(body);
+          const started = await startNewGame(body);
+          if (!started) {
+            $("newGameModal").classList.remove("hidden");
+            return;
+          }
           const outfit = App.webActor?.localName(App.state.character) || App.state.costume_name;
           toast(outfit ? `新对局开始 · ${outfit}` : "新对局开始", "success", 2200);
         } catch (err) {
@@ -3248,8 +3293,12 @@
       withButton(btn, "导入中…", async () => {
         try {
           const text = $("txtPgnArea").value.trim();
+          const leave = await confirmUnfinishedSwitch();
+          if (!leave) return;
           interruptTurn();
-          const res = await apiPost("/api/game/import_pgn", { pgn: text });
+          const res = await apiPost("/api/game/import_pgn", {
+            pgn: text, save_current: leave.saveCurrent,
+          });
           $("pgnModal").classList.add("hidden");
           App.gameSeq++;
           applyState(res.state, { snapToEnd: true });
@@ -3267,7 +3316,7 @@
     if (!App.state) return;
     const nextColor = App.state.user_color === "white" ? "black" : "white";
     try {
-      await startNewGame({
+      const started = await startNewGame({
         character: App.state.character,
         costume: App.webActor?.localId(App.state.character) || App.state.costume,
         random_costume: App.state.random_costume,
@@ -3277,6 +3326,7 @@
         commentary_mode: App.state.commentary_mode,
         opening_coach: !!App.state.opening_coach,
       });
+      if (!started) $("gameOverBanner").classList.remove("hidden");
     } catch (err) {
       toast("开局失败：" + err.message, "error");
     }
@@ -3318,6 +3368,7 @@
         $("webActorStatus").textContent = "立绘加载失败，请刷新页面重试";
       }
       applyState(state, { autoFlip: true, resetClock: true, snapToEnd: true });
+      if (state.review) switchSidebarTab("review");
       prewarmVoice();
 
       if (state.has_pending_commentary) {

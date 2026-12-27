@@ -143,6 +143,12 @@ class ChessGameSession:
         self.pending_commentary: dict[str, Any] | None = None
         self._moods: dict[int, TableMood] = {}
         self._revision = 0
+        self._forked_from = ""
+        self._source_ply = 0
+        # Non-empty while the session mirrors an archived match for review only.
+        # Any mutating operation forks a fresh branch under a new match key first
+        # so the original archive record can never be overwritten by accident.
+        self._archive_view_key = ""
 
         if not self._load_snapshot_unlocked():
             self.new_game(character=self.character)
@@ -202,6 +208,9 @@ class ChessGameSession:
             self._revision += 1
             self._match_key = uuid.uuid4().hex[:12]
             self._match_started_at = datetime.now().strftime("%Y-%m-%d %H:%M")
+            self._forked_from = ""
+            self._source_ply = 0
+            self._archive_view_key = ""
             self.clocks = None
             self.chat_history = []
             self._review_cache = {}
@@ -252,6 +261,9 @@ class ChessGameSession:
             if self.board.turn != self.user_color:
                 raise ValueError("当前不是你的回合")
             self._accept_clocks_unlocked(clocks)
+            if self._archive_view_key:
+                # Playing from a loaded archive silently starts a new branch.
+                self._fork_in_place_unlocked(source_ply=len(self.move_records) + 1)
 
             uci = f"{from_sq.strip().lower()}{to_sq.strip().lower()}"
             if promotion:
@@ -663,6 +675,8 @@ class ChessGameSession:
         with self._lock:
             if not self.move_records:
                 raise ValueError("还没有走棋，无法悔棋")
+            if self._archive_view_key:
+                self._fork_in_place_unlocked(source_ply=len(self.move_records) + 1)
             self._revision += 1
             self.custom_result = None
             self.last_review = None
@@ -694,6 +708,9 @@ class ChessGameSession:
             target_keep = max(0, int(ply) - 1)
             if target_keep >= len(self.move_records):
                 raise ValueError("无效的重下步数")
+            if self._archive_view_key:
+                # "Retry from here" on an archived game becomes a new branch.
+                self._fork_in_place_unlocked(source_ply=max(1, int(ply)))
             self._revision += 1
             self.pending_commentary = None
             self.custom_result = None
@@ -724,6 +741,8 @@ class ChessGameSession:
     def resign(self) -> dict[str, Any]:
         with self._lock:
             if not self.is_finished():
+                if self._archive_view_key:
+                    self._fork_in_place_unlocked(source_ply=len(self.move_records) + 1)
                 self._revision += 1
                 ai_side = "black" if self.user_color == chess.WHITE else "white"
                 self.custom_result = {
@@ -751,6 +770,8 @@ class ChessGameSession:
                 raise ValueError("不限时对局不会超时")
             if self.is_finished():
                 return self.serialize_state()
+            if self._archive_view_key:
+                self._fork_in_place_unlocked(source_ply=len(self.move_records) + 1)
             self._accept_clocks_unlocked(clocks)
             if self.clocks is None:
                 self.clocks = {"white": 0.0, "black": 0.0}
@@ -802,6 +823,8 @@ class ChessGameSession:
         with self._lock:
             if self.is_finished():
                 raise ValueError("对局已结束")
+            if self._archive_view_key:
+                self._fork_in_place_unlocked(source_ply=len(self.move_records) + 1)
             persona = self.catalog.get(self.character)
             rel = self.bridge.get_relationship_snapshot(self.character)
             w_pct = float(self.latest_eval.get("white_win_pct", 50.0))
@@ -870,6 +893,9 @@ class ChessGameSession:
             self._revision += 1
             self._match_key = uuid.uuid4().hex[:12]
             self._match_started_at = datetime.now().strftime("%Y-%m-%d %H:%M")
+            self._forked_from = ""
+            self._source_ply = 0
+            self._archive_view_key = ""
             self.clocks = None
             self.start_fen = start_fen
             self.board = chess.Board(start_fen)
@@ -1104,15 +1130,18 @@ class ChessGameSession:
             ),
         }
 
-    def _archive_match_unlocked(self) -> None:
-        if self.drill_target is not None or len(self.move_records) < 2:
+    def _archive_match_unlocked(self, *, allow_unfinished: bool = False,
+                                reason_zh_override: str = "") -> None:
+        if self.drill_target is not None:
+            return
+        if len(self.move_records) < (1 if allow_unfinished else 2):
             return
         persona = self.catalog.get(self.character)
         ucis = [m["uci"] for m in self.move_records]
         opening = OPENING_BOOK.identify_game(ucis, start_fen=self.start_fen)
         outcome = self.game_outcome_dict()
         accuracy, mistakes = self._extract_user_mistakes_unlocked()
-        if not outcome["over"] and not mistakes:
+        if not outcome["over"] and not allow_unfinished and not mistakes:
             return
         self.bridge.relationships.save_match({
             "match_key": self._match_key,
@@ -1122,15 +1151,269 @@ class ChessGameSession:
             "user_color": "white" if self.user_color == chess.WHITE else "black",
             "elo": self.custom_elo or persona.elo,
             "opening_name": f"{opening['eco']} {opening['name_zh']}",
-            "result": outcome["result"],
-            "winner": outcome["winner"],
-            "reason_zh": outcome["reason_zh"],
+            "result": outcome["result"] if outcome["over"] else "*",
+            "winner": outcome["winner"] if outcome["over"] else "",
+            "reason_zh": reason_zh_override or outcome["reason_zh"],
             "plies": len(self.move_records),
             "accuracy": accuracy,
             "start_fen": self.start_fen,
             "pgn": self.export_pgn(),
             "mistakes": mistakes,
+            "moves": self.move_records,
+            "forked_from": self._forked_from,
+            "source_ply": self._source_ply,
+            "time_control": self.time_control,
+            "custom_elo": self.custom_elo,
+            "costume": self.costume,
         })
+
+    def _fork_in_place_unlocked(self, *, source_ply: int) -> None:
+        """Promote an archive review into a new live branch under a fresh key."""
+        parent = self._archive_view_key
+        if not parent:
+            return
+        self._forked_from = parent
+        self._source_ply = max(1, int(source_ply or 1))
+        self._archive_view_key = ""
+        self._match_key = uuid.uuid4().hex[:12]
+        self._match_started_at = datetime.now().strftime("%Y-%m-%d %H:%M")
+        self.last_review = None
+        self._revision += 1
+
+    def park_current_unfinished(self) -> bool:
+        """Store the in-progress live game in history as an unfinished match."""
+        with self._lock:
+            if self._archive_view_key or self.drill_target is not None:
+                return False
+            if not self.move_records or self.is_finished():
+                return False
+            self._archive_match_unlocked(allow_unfinished=True, reason_zh_override="中途保存")
+            self._save_snapshot_unlocked()
+            return True
+
+    def get_archive_detail(self, match_key: str) -> dict[str, Any]:
+        """Read-only history detail: never mutates the active session."""
+        match = self.bridge.relationships.get_match(str(match_key or ""))
+        if not match:
+            raise ValueError("未找到该历史对局记录")
+        start_fen = str(match.get("start_fen") or chess.STARTING_FEN)
+        pgn = str(match.get("pgn") or "")
+        san_moves: list[str] = []
+        uci_moves: list[str] = []
+        fens: list[str] = [start_fen]
+        rich_moves: list[dict[str, Any]] = []
+
+        stored = [m for m in (match.get("moves") or []) if isinstance(m, dict) and m.get("uci")]
+        stored.sort(key=lambda m: int(m.get("ply") or 0))
+        complete = (
+            bool(stored)
+            and [int(m.get("ply") or 0) for m in stored] == list(range(1, len(stored) + 1))
+            and int(match.get("plies") or len(stored)) == len(stored)
+        )
+        board = chess.Board(start_fen)
+        if complete:
+            for rec in stored:
+                try:
+                    move = chess.Move.from_uci(str(rec["uci"]))
+                    if move not in board.legal_moves:
+                        break
+                except ValueError:
+                    break
+                uci_moves.append(move.uci())
+                san_moves.append(str(rec.get("san") or board.san(move)))
+                board.push(move)
+                fens.append(board.fen())
+                rich_moves.append({
+                    key: rec.get(key) for key in (
+                        "ply", "san", "uci", "mover", "classification", "label_zh",
+                        "badge", "accuracy", "eval_text", "white_win_pct",
+                        "best_move_san", "color", "gives_check", "is_capture",
+                    )
+                })
+        if not uci_moves and pgn:
+            game = chess.pgn.read_game(io.StringIO(pgn))
+            if game is not None:
+                board = game.board()
+                start_fen = board.fen()
+                fens = [start_fen]
+                for move in game.mainline_moves():
+                    san_moves.append(board.san(move))
+                    uci_moves.append(move.uci())
+                    board.push(move)
+                    fens.append(board.fen())
+                rich_moves = []
+        if complete and len(uci_moves) != len(stored):
+            # A truncated/invalid stored timeline: fall back to the PGN.
+            uci_moves, san_moves, fens, rich_moves = [], [], [start_fen], []
+            if pgn:
+                game = chess.pgn.read_game(io.StringIO(pgn))
+                if game is not None:
+                    board = game.board()
+                    fens = [board.fen()]
+                    for move in game.mainline_moves():
+                        san_moves.append(board.san(move))
+                        uci_moves.append(move.uci())
+                        board.push(move)
+                        fens.append(board.fen())
+
+        terminal = [chess.Board(start_fen).is_game_over()] if not uci_moves else []
+        check_board = chess.Board(start_fen)
+        if not terminal:
+            terminal.append(check_board.is_game_over())
+        for uci in uci_moves:
+            try:
+                move = chess.Move.from_uci(uci)
+                if move not in check_board.legal_moves:
+                    break
+            except ValueError:
+                break
+            check_board.push(move)
+            terminal.append(check_board.is_game_over())
+        if len(terminal) != len(san_moves) + 1:
+            terminal = []
+
+        meta = {
+            key: value for key, value in match.items()
+            if key not in ("moves", "pgn")
+        }
+        meta["pgn"] = pgn
+        meta["mistakes"] = list(match.get("mistakes") or [])
+        return {
+            "match": meta,
+            "moves": rich_moves if len(rich_moves) == len(san_moves) else [],
+            "san_moves": san_moves,
+            "uci_moves": uci_moves,
+            "fens": fens if len(fens) == len(san_moves) + 1 else [start_fen],
+            "terminal": terminal,
+            "start_fen": start_fen,
+            "is_unfinished": str(match.get("result") or "*") == "*",
+            "pgn": pgn,
+        }
+
+    def fork_archived_match(self, match_key: str, ply: int) -> dict[str, Any]:
+        """Start a new branch from before `ply` (1-based) of an archived match."""
+        with self._lock:
+            match = self.bridge.relationships.get_match(str(match_key or ""))
+            if not match:
+                raise ValueError("未找到该历史对局记录")
+            try:
+                ply = int(ply)
+            except (TypeError, ValueError):
+                raise ValueError("无效的分支手数") from None
+            pgn = str(match.get("pgn") or "")
+            start_fen = str(match.get("start_fen") or chess.STARTING_FEN)
+            stored = [m for m in (match.get("moves") or []) if isinstance(m, dict) and m.get("uci")]
+            stored.sort(key=lambda m: int(m.get("ply") or 0))
+            complete = (
+                bool(stored)
+                and [int(m.get("ply") or 0) for m in stored] == list(range(1, len(stored) + 1))
+                and int(match.get("plies") or len(stored)) == len(stored)
+            )
+            prefix_records: list[dict[str, Any]] = []
+            if complete:
+                total = len(stored)
+                if ply < 1 or ply > total + 1:
+                    raise ValueError("无效的分支手数")
+                prefix_records = [dict(m) for m in stored[: ply - 1]]
+                board = chess.Board(start_fen)
+                for rec in prefix_records:
+                    move = chess.Move.from_uci(str(rec["uci"]))
+                    if move not in board.legal_moves:
+                        raise ValueError("历史棋谱已损坏，无法创建分支")
+                    board.push(move)
+            else:
+                game = chess.pgn.read_game(io.StringIO(pgn)) if pgn else None
+                if game is None:
+                    raise ValueError("历史棋谱已损坏，无法创建分支")
+                start_fen = game.board().fen()
+                game_moves = list(game.mainline_moves())
+                total = len(game_moves)
+                if ply < 1 or ply > total + 1:
+                    raise ValueError("无效的分支手数")
+                prefix_moves = game_moves[: ply - 1]
+                board = game.board()
+                for move in prefix_moves:
+                    board.push(move)
+                if prefix_moves:
+                    review = self.engine.review_full_game(
+                        [m.uci() for m in prefix_moves],
+                        start_fen=start_fen, time_per_pos=None, depth=IMPORT_REVIEW_DEPTH,
+                    )
+                    prefix_records = list(review["timeline"])
+                else:
+                    prefix_records = []
+            if board.is_game_over():
+                raise ValueError("该局面已经终局，无法继续对弈；请选择更早的一手")
+
+            try:
+                persona = self.catalog.get(str(match.get("character") or ""))
+            except ValueError:
+                persona = self.catalog.get(self.catalog.default)
+            choices = self.catalog.costumes(persona.character)
+            costume = str(match.get("costume") or "")
+            if costume not in choices:
+                costume = next(iter(choices), "")
+            raw_custom_elo = match.get("custom_elo")
+            try:
+                custom_elo = (
+                    int(raw_custom_elo)
+                    if raw_custom_elo is not None and int(raw_custom_elo) >= 400
+                    else None
+                )
+            except (TypeError, ValueError):
+                custom_elo = None
+            time_control = str(match.get("time_control") or "rapid_10_0") or "rapid_10_0"
+            if time_control not in (
+                "rapid_10_0", "rapid_15_10", "blitz_5_0", "blitz_3_2",
+                "bullet_1_0", "unlimited",
+            ):
+                time_control = "rapid_10_0"
+
+            self.character = persona.character
+            self.costume = costume
+            self.costume_name = choices.get(costume, "")
+            self.random_costume = False
+            self.user_color = chess.BLACK if match.get("user_color") == "black" else chess.WHITE
+            self.custom_elo = custom_elo
+            self.time_control = time_control
+            self.opening_coach = False
+            self._last_opening_tip = ""
+            self.start_fen = start_fen
+            self.board = board
+            self.move_records = prefix_records
+            self._moods = {}
+            self._revision += 1
+            self._match_key = uuid.uuid4().hex[:12]
+            self._match_started_at = datetime.now().strftime("%Y-%m-%d %H:%M")
+            self._forked_from = str(match["match_key"])
+            self._source_ply = ply
+            self._archive_view_key = ""
+            self.clocks = None
+            self.chat_history = []
+            self._review_cache = {}
+            self._live_lines_cache = {}
+            self.custom_result = None
+            self.drill_target = None
+            self.last_review = None
+            self.pending_commentary = None
+            self.latest_eval = self.engine.evaluate_position(self.board, time_limit=0.05, depth=10)
+            self._cache_live_lines_unlocked(self.board.fen(), self.latest_eval.get("lines"))
+            if not self.board.is_game_over() and self.board.turn != self.user_color:
+                _, pos2_lines = self._play_ai_turn_unlocked()
+                if pos2_lines and not self.is_finished():
+                    self.latest_eval = lines_to_eval_dict(self.board, pos2_lines)
+            if self.commentary_mode != "quiet":
+                self.pending_commentary = {
+                    "type": "fork",
+                    "event_key": "fork",
+                    "prompt": (
+                        f"用户翻出了之前与{persona.display_name}的一局棋（{match.get('played_at') or '此前'}），"
+                        f"从第 {ply} 手之前的局面开了一个新分支继续对弈。"
+                        "请用你的角色性格自然地说一句『从这里接着下吧』之类的开场话（1～2句话），并结合当前局面。"
+                    ),
+                }
+            self._save_snapshot_unlocked()
+            return self.serialize_state()
 
     def drill_mistake(self, match_key: str, ply: int) -> dict[str, Any]:
         match = self.bridge.relationships.get_match(match_key)
@@ -1197,17 +1480,25 @@ class ChessGameSession:
                 persona = self.catalog.get(match["character"])
                 self.character = persona.character
                 choices = self.catalog.costumes(persona.character)
+                saved_costume = str(match.get("costume") or "")
+                if saved_costume and saved_costume in choices:
+                    self.costume = saved_costume
+                    self.costume_name = choices.get(saved_costume, "")
                 if self.costume not in choices:
                     self.costume = next(iter(choices), "")
                     self.costume_name = choices.get(self.costume, "")
             except ValueError:
                 pass
             self.user_color = chess.BLACK if match.get("user_color") == "black" else chess.WHITE
-            state = self.import_pgn_or_fen(match["pgn"])
+            self.import_pgn_or_fen(match["pgn"])
             self._match_key = str(match["match_key"])
             self._match_started_at = str(match.get("played_at") or self._match_started_at)
+            self._forked_from = str(match.get("forked_from") or "")
+            self._source_ply = int(match.get("source_ply") or 0)
+            # Review-only mirror of the archived game; a move/retry forks a branch.
+            self._archive_view_key = str(match["match_key"])
             self._save_snapshot_unlocked()
-            return state
+            return self.serialize_state()
 
     def _save_snapshot_unlocked(self) -> None:
         if not self.snapshot_path:
@@ -1240,6 +1531,9 @@ class ChessGameSession:
             },
             "custom_result": self.custom_result,
             "drill_target": self.drill_target,
+            "forked_from": self._forked_from,
+            "source_ply": self._source_ply,
+            "archive_view": self._archive_view_key,
             "last_review": self.last_review,
             "clocks": self.clocks,
         }
@@ -1309,6 +1603,9 @@ class ChessGameSession:
                 self.latest_eval = self.engine.evaluate_position(self.board, time_limit=0.04, depth=9)
             self.custom_result = data.get("custom_result") if isinstance(data.get("custom_result"), dict) else None
             self.drill_target = data.get("drill_target") if isinstance(data.get("drill_target"), dict) else None
+            self._forked_from = str(data.get("forked_from") or "")
+            self._source_ply = int(data.get("source_ply") or 0)
+            self._archive_view_key = str(data.get("archive_view") or "")
             self.last_review = data.get("last_review") if isinstance(data.get("last_review"), dict) else None
             self.clocks = None
             self._accept_clocks_unlocked(data.get("clocks"))
@@ -1452,6 +1749,7 @@ class ChessGameSession:
                 drill_public = {**self.drill_target, "remaining_unsolved": rem_unsolved}
 
             return {
+                "match_key": self._match_key,
                 "character": self.character,
                 "costume": self.costume,
                 "costume_name": self.costume_name,
@@ -1482,6 +1780,9 @@ class ChessGameSession:
                 },
                 "outcome": outcome,
                 "drill": drill_public,
+                "forked_from": self._forked_from,
+                "source_ply": self._source_ply,
+                "archive_view": bool(self._archive_view_key),
                 "table_mood": self._table_mood(outcome).public(),
                 "has_pending_commentary": self.pending_commentary is not None,
                 "chat_history": self.chat_history,
