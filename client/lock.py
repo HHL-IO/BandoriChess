@@ -24,7 +24,12 @@ _ERROR_ALREADY_EXISTS = 183
 
 
 def pid_alive(pid: int) -> bool:
-    """Return True when a process with this PID currently exists."""
+    """Return True when a process with this PID is currently alive.
+
+    Zombies (exited children not yet reaped by their parent) still answer
+    ``kill(pid, 0)`` on POSIX, but they are not alive and must not keep a
+    single-instance lock or an external service stop waiting forever.
+    """
     if pid <= 0:
         return False
     if os.name == "nt":
@@ -58,7 +63,35 @@ def pid_alive(pid: int) -> bool:
             finally:
                 close_handle(handle)
         except Exception:
-            pass  # fall back to the portable (weaker) check below
+            # Conservative on Windows: never fall through to os.kill(pid, 0),
+            # which may deliver a console control event instead of probing.
+            return True
+    return _posix_pid_alive(pid)
+
+
+def _posix_pid_alive(pid: int) -> bool:
+    """Portable POSIX probe; treats zombies and our own unreaped children as gone."""
+    # If this is our own child, WNOHANG reaps a zombie and reports it gone.
+    # For a live child it simply returns 0; for a non-child it raises.
+    try:
+        waited, _status = os.waitpid(pid, getattr(os, "WNOHANG", 0))
+        if waited == pid:
+            return False
+    except (ChildProcessError, OSError):
+        pass
+    # A zombie whose parent is another process cannot be reaped by us; on
+    # Linux /proc exposes its state. 'Z' = zombie, 'X'/'x' = dead.
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text(encoding="ascii", errors="replace")
+    except OSError:
+        stat = ""
+    if stat:
+        try:
+            state = stat.rsplit(")", 1)[1].split()[0]
+        except (IndexError, ValueError):
+            state = ""
+        if state in ("Z", "X", "x"):
+            return False
     try:
         os.kill(pid, 0)
     except PermissionError:

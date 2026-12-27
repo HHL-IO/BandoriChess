@@ -213,6 +213,51 @@ class SingleInstanceLockTests(unittest.TestCase):
         finally:
             self._stop_process(live)
 
+    def test_pid_alive_treats_unreaped_zombie_as_dead(self):
+        if os.name == "nt":
+            self.skipTest("POSIX zombie semantics")
+        proc = subprocess.Popen([sys.executable, "-c", "pass"])
+
+        def reap():
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=5)
+            except ChildProcessError:
+                pass  # pid_alive already reaped our direct child
+
+        self.addCleanup(reap)
+        stat_path = Path(f"/proc/{proc.pid}/stat")
+        deadline = time.monotonic() + 10
+        saw_zombie = False
+        while time.monotonic() < deadline:
+            try:
+                stat = stat_path.read_text(encoding="ascii", errors="replace")
+                state = stat.rsplit(")", 1)[1].split()[0]
+            except (OSError, IndexError):
+                state = ""
+            if state == "Z":
+                saw_zombie = True
+                break
+            time.sleep(0.01)
+        if not saw_zombie:
+            self.skipTest("cannot observe /proc zombie state on this platform")
+        # Deliberately do not poll()/wait(): an unreaped zombie still answers
+        # kill(pid, 0), which used to make external-service shutdown spin for
+        # two seconds and then report failure on Linux.
+        self.assertFalse(lock.pid_alive(proc.pid))
+
+    def test_posix_zombie_state_is_not_alive(self):
+        # Cross-platform unit check for the Linux /proc parser: a zombie must
+        # be rejected without ever calling os.kill(pid, 0).
+        stat = "4242 (python) Z 1 4242 4242 0 -1 4194304 0 0 0 0 0 0 0 0 20 0 1 0 1 0 0"
+        with mock.patch.object(lock.os, "waitpid", side_effect=ChildProcessError), \
+                mock.patch.object(lock.Path, "read_text", return_value=stat), \
+                mock.patch.object(lock.os, "kill") as probe:
+            self.assertFalse(lock._posix_pid_alive(4242))
+        probe.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()
