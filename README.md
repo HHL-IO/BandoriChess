@@ -79,7 +79,7 @@ Windows 下配置好 `.venv` 后，日常直接双击 [`start.bat`](start.bat) �
 
 **棋局记录与分支续下**：控制台新增「棋局记录」页，可搜索/筛选最近 80 局历史与**中途对局**；点选后以**只读小棋盘 + 走子列表**逐手预览（控制台不做交互棋盘）。支持「从此处继续」创建**新分支**（原历史记录保留，继承对手、执色、Elo、开局与用时，从原局第 N 手前的局面重新开始）、「打开复盘」在对弈窗口载入历史棋谱、复制 PGN，以及「保存当前为中途对局」。切换对局（新局 / 导入 / 载入 / 错题 / 分支）前，若当前对局尚未完成，控制台与网页都会询问**保存为中途对局 / 不保存继续 / 取消**；顶栏「刷新对弈」可关闭并重载对弈窗口。后端新增 `GET /api/archive/detail`、`GET /api/archive?limit=`、`POST /api/archive/fork`、`POST /api/archive/park_current` 及替换接口的 `save_current` 选项；`match_history` 通过增量列迁移兼容旧数据库。
 
-**客户端 2.3.0（Encore）**：控制台视觉改为「后台场记」——纸张底色、墨色顶栏与玫红信号色；启动时从 Tk 实际可见的字体中解析 `Noto Sans SC` / `Inter` / `Cascadia Mono`，不再把不存在的 `Segoe UI Variable` 回退成宋体。`client/ui/winutil.py` 在构建页面前清除 `TkTopLevel` / `TkChild` 两个原生窗口类的 `CS_HREDRAW|CS_VREDRAW` 标志（控制台有 450+ 原生子窗口，原先拖拽缩放会触发整窗反复擦除重绘），并用 DWM 将 Windows 11 标题栏染成墨色；按钮无变化时不重绘、滚动条改为轻量自绘、棋局记录页改为无嵌套滚动的自适应双栏。Web 对弈界面同步改为「after-hours stage」：墨色舞台、奶油字幕卡、玫红主操作，顶栏与按钮的 emoji 换成线性 SVG，保留原三栏棋盘布局、五套棋盘主题与全部交互。另修复 POSIX 下已退出但尚未被父进程回收的僵尸子进程仍被 `kill(pid, 0)` 判为存活、导致外部服务停止在 Linux CI 上等待超时的问题。
+**客户端 2.3.1（Encore）**：控制台视觉改为「后台场记」——纸张底色、墨色顶栏与玫红信号色；启动时从 Tk 实际可见的字体中解析 `Noto Sans SC` / `Inter` / `Cascadia Mono`，不再把不存在的 `Segoe UI Variable` 回退成宋体。`client/ui/winutil.py` 在构建页面前清除 `TkTopLevel` / `TkChild` 两个原生窗口类的 `CS_HREDRAW|CS_VREDRAW` 标志（控制台有 450+ 原生子窗口，原先拖拽缩放会触发整窗反复擦除重绘），并用 DWM 将 Windows 11 标题栏染成墨色；按钮无变化时不重绘、滚动条改为轻量自绘、棋局记录页改为无嵌套滚动的自适应双栏。Web 对弈界面同步改为「after-hours stage」：墨色舞台、奶油字幕卡、玫红主操作，顶栏与按钮的 emoji 换成线性 SVG，保留原三栏棋盘布局、五套棋盘主题与全部交互。2.3.1 修复 POSIX 下已退出但尚未被父进程回收的僵尸子进程仍被 `kill(pid, 0)` 判为存活、导致外部服务停止在 Linux CI 上等待超时的问题。
 
 ### Windows EXE 发行版
 
