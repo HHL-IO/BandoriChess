@@ -4,16 +4,22 @@ from zipfile import ZIP_DEFLATED, ZipFile
 
 ROOT = Path(__file__).resolve().parents[1]
 FILES = {
-    "": ".gitignore LICENSE README.md requirements.txt start.bat play.py",
+    "": ".gitignore LICENSE README.md requirements.txt start.bat start_client.vbs play.py",
     ".github/workflows": "ci.yml",
+    "client": (
+        "__init__.py __main__.py api.py browser.py config.py diagnostics.py main.py "
+        "lock.py paths.py payloads.py service.py theme.py"
+    ),
+    "client/ui": "__init__.py shell.py widgets.py",
+    "client/ui/pages": "__init__.py data_page.py diagnostics_page.py service_page.py settings_page.py",
     "bandori_chess": (
         "__init__.py companion.py game_session.py llm_api_compat.py llm_thinking.py "
         "local_voice.py openings.py personas.py relationship.py review_engine.py server.py settings.py table_mood.py tts.py web_models.py"
     ),
     "bandori_chess/static": "app.js index.html pieces.js styles.css web_actor.js",
     "docs": "arena-live.png banner.svg review-panel.png",
-    "tests": "test_chess.py",
-    "tools": "portraits.py source_zip.py web_smoke.py",
+    "tests": "test_chess.py test_client.py",
+    "tools": "build_exe.py GameWindow.cs exe_entry.py portraits.py source_zip.py web_smoke.py",
     "web_stage": "build.mjs",
     "web_stage/public": "clock.js fflate.txt lucide.txt mochi.txt notices.txt runtime.js",
     "web_stage/public/lin": "atlas.png lin.moc3 lin.model3.json Idle.motion3.json Wave.motion3.json warm.exp3.json",

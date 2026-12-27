@@ -67,6 +67,16 @@ py -3.13 -m venv .venv
 
 Windows 下配置好 `.venv` 后，日常直接双击 [`start.bat`](start.bat) 即可启动并打开 `http://127.0.0.1:18484/`（再次双击会自动复用已运行的服务；在终端按 `Ctrl+C` 退出）。
 
+也可双击 [`start_client.vbs`](start_client.vbs) 启动**无黑框桌面控制台**：深色高 DPI 清晰界面，一键启动/停止服务、可视化配置大模型/语音/引擎与缓存策略、只读检查当前对局、棋手关系、历史错题与运行缓存。控制台用独立的 WebView2 对弈窗口显示棋盘，不会复用 Chrome/Edge 的用户配置。首次从源码运行前，在项目 `.venv` 中执行 `python tools/build_exe.py --viewer-only` 生成窗口组件；关闭控制台会一并停止由它启动的服务。
+
+### Windows EXE 发行版
+
+当前已构建的 Windows 文件夹发行版位于 `桌面对弈-WebView2/`。日常请双击 [`桌面对弈-WebView2/BandoriChessConsole.exe`](桌面对弈-WebView2/BandoriChessConsole.exe) 启动**无黑框桌面控制台**；整个文件夹需要一起保留。它内含 Python 3.13、Tkinter、后端服务、公开 WebGL2 前端资源及独立对弈窗口组件，**无需安装 Python 或启动脚本**。对弈窗口等待本机服务健康检查通过后才打开；如果未能打开，窗口会显示错误状态与重试按钮，控制台也会记录具体错误。关闭控制台会一并停止由它启动的服务。
+
+EXE 不打包 `private/` 和 `.runtime/`（私有素材、密钥、关系库与续盘快照）。将其放在本项目目录（与 `private/` 同级）即可直接使用现有棋手、模型、语音与存档；放到其他目录时可在控制台「服务总览 → 项目目录」或环境变量 `BANDORI_CHESS_HOME` 指定数据目录，未指定时也会以原创示例角色「小凛」和内置引擎运行。需要重新构建时，在项目 `.venv` 安装 `pyinstaller` 后执行 `python tools/build_exe.py --copy-root`。该命令重新生成 `dist/BandoriChessConsole/` 并更新上面的发行文件夹；`dist/` 是可再生构建产物，不需要时可以删除。
+
+仓库根目录的旧 EXE 副本、`dist/`、`.runtime/exe-build/`、`.runtime/exe-tmp/` 和 `.runtime/*-smoke-*/` 都是可再生的构建或验收产物，不作为日常运行依赖。清理时只删除已确认的具体目录；保留 `.runtime/` 中的 `active_game.json`、`chess.db`、用户设置、浏览器配置、模型环境、WebView2 SDK/组件和服务资源。不要清空 `.runtime/`。
+
 ### 2. 可选增强配置
 
 - **接入 Stockfish 强引擎（GPL-3.0）**：未安装外部引擎时使用内置 Python 简易引擎；从 [Stockfish 官网](https://stockfishchess.org/download/) 或 [GitHub Releases](https://github.com/official-stockfish/Stockfish/releases) 下载可执行文件放到 `private/vendor/stockfish/stockfish.exe`（或设置环境变量 `BANDORI_CHESS_STOCKFISH` 指向可执行文件），即可解锁高水平棋风模拟与深度复盘。
@@ -100,6 +110,8 @@ flowchart LR
 BandoriChess/
 ├── play.py                     # 本地 Web 服务启动入口（默认 127.0.0.1:18484）
 ├── start.bat                   # Windows 一键启动/复用脚本
+├── start_client.vbs            # Windows 无黑框启动桌面控制台
+├── 桌面对弈-WebView2/           # 本机 Windows 文件夹发行版（BandoriChessConsole.exe）
 ├── requirements.txt            # 纯净依赖清单（仅 chess 与 requests）
 ├── .github/workflows/ci.yml    # GitHub Actions：JS 语法检查、离线回归测试与源码包校验
 ├── bandori_chess/
@@ -119,8 +131,10 @@ BandoriChess/
 ├── web_stage/
 │   ├── build.mjs               # WebGL2 Cubism 运行库构建脚本
 │   └── public/                 # 编译产物 runtime.js、第三方声明与原创模型「小凛 (lin)」
-├── tools/                      # 头像截图生成、自动化浏览器冒烟与白名单源码打包
-└── tests/                      # 39 项全链路离线回归测试
+├── client/                     # Tkinter 桌面控制台：服务管理、参数配置、数据检查与诊断
+├── tools/                      # EXE 构建、头像截图生成、浏览器冒烟与白名单源码打包
+├── tests/                      # 64 项全链路离线回归测试（含客户端核心层）
+└── dist/                       # 重新构建时生成的临时发行目录
 ```
 
 </details>
@@ -165,7 +179,7 @@ huggingface-cli download Qwen/Qwen3-TTS-12Hz-0.6B-Base --local-dir private/Qwen3
 .\.venv\Scripts\python.exe -B -m unittest discover -s tests -v
 ```
 
-当前共 **39 项**离线回归测试，覆盖对局/复盘（含实时进度与换局即刻取消）/走子引擎搜索去重/开局陪练/语音抢占/续盘/跨局交手记忆/每角色衣柜记忆/错题连续闯关持久化/棋钟超时（含 FIDE 子力不足判和），以及 `HTTP/1.1` 长连接、LLM 连接池、模型与静态资源 ETag、配置与人设签名缓存、云端与本地语音缓存治理等。
+当前共 **64 项**离线回归测试，覆盖对局/复盘（含实时进度与换局即刻取消）/走子引擎搜索去重/开局陪练/语音抢占/续盘/跨局交手记忆/每角色衣柜记忆/错题连续闯关持久化/棋钟超时（含 FIDE 子力不足判和），以及 `HTTP/1.1` 长连接、LLM 连接池、模型与静态资源 ETag、配置与人设签名缓存、云端与本地语音缓存治理、只读诊断接口与桌面控制台核心层等。
 
 完整浏览器冒烟测试 `python -B tools/web_smoke.py` 需要本机 Chrome、Playwright、Stockfish 及本地棋手素材（默认使用离线台词与本地参考音频；传入 `--cloud` 会真实调用已配置的付费云端服务）。
 

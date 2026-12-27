@@ -4,9 +4,17 @@ import json
 from pathlib import Path
 import time
 from urllib.request import ProxyHandler, build_opener
-import webbrowser
 
 from bandori_chess.server import BandoriChessApp, create_http_server
+from threading import Thread
+from client.browser import open_external
+
+
+def open_browser(url: str) -> None:
+    try:
+        open_external(url)
+    except OSError as exc:
+        print(exc, flush=True)
 
 
 def main():
@@ -24,7 +32,7 @@ def main():
     if isinstance(health, dict) and health.get("app") == "bandori-chess-web":
         print("Bandori Chess:", url)
         if not options.no_browser:
-            webbrowser.open(url)
+            open_browser(url)
         return
 
     app = BandoriChessApp(Path(__file__).resolve().parent)
@@ -43,7 +51,7 @@ def main():
             url = f"http://127.0.0.1:{server.server_port}/"
             print(f"Bandori Chess: {url}  |  {app.engine.engine_name}  |  Ctrl+C to quit", flush=True)
             if not options.no_browser:
-                webbrowser.open(url)
+                Thread(target=open_browser, args=(url,), daemon=True).start()
             server.serve_forever()
     except KeyboardInterrupt:
         pass

@@ -1145,3 +1145,52 @@ class BandoriChessTestSuite(unittest.TestCase):
         p_custom = self.app.bridge._build_chess_system_prompt(self.player, persona, "小明", board_ctx)
         self.assertIn("对手称呼：小明", p_custom)
         self.assertIn("不要叫“棋友”", p_custom)
+
+    def test_40_diagnostics_voice_settings_and_cache_prune(self):
+        diag = self._get("/api/diagnostics")
+        self.assertEqual(diag["app"], "bandori-chess-web")
+        self.assertIsInstance(diag["pid"], int)
+        self.assertIn("runtime", diag)
+        self.assertIn("tts_cache", diag["runtime"])
+        self.assertNotIn("llm_api_key", json.dumps(diag))
+        self.assertNotIn("siliconflow_tts_api_key", json.dumps(diag))
+        voice = self._get("/api/voice/settings")["voice"]
+        self.assertIn("provider", voice)
+        self.assertIn("enabled", voice)
+        with self.assertRaises(urllib.error.HTTPError) as exc:
+            self._post("/api/diagnostics/cache_prune", {"confirm": False})
+        self.assertEqual(exc.exception.code, 400)
+
+        cache = self.app.runtime / "tts_cache"
+        cache.mkdir(exist_ok=True)
+        old = cache / "expired_test.bin"
+        fresh = cache / "fresh_test.bin"
+        old.write_bytes(b"old")
+        fresh.write_bytes(b"fresh")
+        import os
+        import time
+        os.utime(old, (time.time() - 20 * 86400, time.time() - 20 * 86400))
+        pruned = self._post("/api/diagnostics/cache_prune", {
+            "confirm": True, "max_files": 1, "max_age_days": 14,
+        })["diagnostics"]
+        self.assertFalse(old.exists())
+        self.assertTrue(fresh.exists())
+        self.assertEqual(pruned["runtime"]["tts_cache"]["cloud"]["files"], 1)
+        fresh.unlink(missing_ok=True)
+
+    def test_41_advanced_settings_persist_and_validate(self):
+        adv = self._get("/api/advanced/settings")["advanced"]
+        self.assertEqual(adv["tts_cache_days"], 14)
+        self.assertEqual(adv["tts_cache_max_files"], 160)
+        self.assertEqual(adv["engine_stockfish_path"], "")
+        with self.assertRaises(urllib.error.HTTPError) as exc:
+            self._post("/api/advanced/settings", {"engine_stockfish_path": "C:/no-such-stockfish.exe"})
+        self.assertEqual(exc.exception.code, 400)
+        saved = self._post("/api/advanced/settings", {
+            "tts_cache_days": 7, "tts_cache_max_files": 50,
+        })["advanced"]
+        self.assertEqual(saved["tts_cache_days"], 7)
+        self.assertEqual(saved["tts_cache_max_files"], 50)
+        diag = self._get("/api/diagnostics")
+        self.assertEqual(diag["cache_policy"], {"days": 7, "max_files": 50})
+        self.assertEqual(self._get("/api/advanced/settings")["advanced"]["tts_cache_days"], 7)

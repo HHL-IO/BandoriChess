@@ -29,6 +29,7 @@ jobs:
         run: |
           node --check bandori_chess/static/app.js
           node --check bandori_chess/static/web_actor.js
+          node --check web_stage/public/clock.js
 
       - name: Run offline regression suite
         run: python -B -X utf8 -m unittest discover -s tests -v

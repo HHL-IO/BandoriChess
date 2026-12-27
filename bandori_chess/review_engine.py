@@ -155,8 +155,8 @@ def detect_sacrifice(board_before: chess.Board, move: chess.Move) -> bool:
     return False
 
 
-def discover_stockfish_binary(project_root: Path) -> Path | None:
-    env_override = os.environ.get("BANDORI_CHESS_STOCKFISH", "").strip()
+def discover_stockfish_binary(project_root: Path, override: str = "") -> Path | None:
+    env_override = str(override or "").strip() or os.environ.get("BANDORI_CHESS_STOCKFISH", "").strip()
     if env_override and Path(env_override).is_file():
         return Path(env_override).resolve()
     vendor_dir = project_root / "vendor" / "stockfish"
@@ -255,25 +255,34 @@ class PurePythonFallbackEvaluator:
 class ChessEngineService:
     """Thread-safe Stockfish UCI service with MultiPV analysis, persona move play, and Game Review."""
 
-    def __init__(self, project_root: Path) -> None:
+    def __init__(self, project_root: Path, *, stockfish_override: str = "") -> None:
         self.project_root = Path(project_root)
         self._lock = threading.RLock()
         self._engine: chess.engine.SimpleEngine | None = None
         self._engine_path: Path | None = None
+        self.stockfish_override = str(stockfish_override or "").strip()
+
+    def set_stockfish_override(self, path: str) -> None:
+        override = str(path or "").strip()
+        with self._lock:
+            if override == self.stockfish_override:
+                return
+            self.stockfish_override = override
+            self._close_unlocked()
 
     @property
     def engine_name(self) -> str:
-        path = discover_stockfish_binary(self.project_root)
+        path = discover_stockfish_binary(self.project_root, self.stockfish_override)
         if path is not None:
             return f"Stockfish ({path.name})"
         return "Python Fallback Engine"
 
     @property
     def has_stockfish(self) -> bool:
-        return discover_stockfish_binary(self.project_root) is not None
+        return discover_stockfish_binary(self.project_root, self.stockfish_override) is not None
 
     def _ensure_engine(self) -> chess.engine.SimpleEngine | None:
-        path = discover_stockfish_binary(self.project_root)
+        path = discover_stockfish_binary(self.project_root, self.stockfish_override)
         if path is None:
             return None
         if self._engine is not None and self._engine_path == path:

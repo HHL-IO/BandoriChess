@@ -11,3 +11,10 @@ config.json
 .env*
 *.log
 node_modules/
+dist/
+*.spec
+BandoriChessConsole.exe
+BandoriChessConsole-Fixed.exe
+client_error.log
+桌面对弈-WebView2/
+.workbuddy/

@@ -19,8 +19,9 @@ from urllib.parse import parse_qs, unquote, urlparse
 from bandori_chess.game_session import ChessGameSession
 from bandori_chess.personas import PersonaCatalog
 from bandori_chess.review_engine import ChessEngineService
+from bandori_chess.settings import ConfigManager
 from bandori_chess.companion import Companion
-from bandori_chess.tts import SiliconFlowVoiceCloner
+from bandori_chess.tts import SiliconFlowVoiceCloner, prune_tts_cache_dir
 from bandori_chess.web_models import WebModels
 
 
@@ -173,7 +174,9 @@ class BandoriChessApp:
     def __init__(self, project_root: Path, *, runtime: Path | None = None, config_path: Path | None = None):
         assets = project_root / "private"
         runtime = runtime or project_root / ".runtime"
+        self.runtime = runtime
         config_path = config_path or assets / "config.json"
+        self.config_path = config_path
         roster = assets / "players.json"
         profiles = json.loads(roster.read_text("utf-8")) if roster.is_file() else []
         players = {p["character"] for p in profiles if re.fullmatch(r"[a-z0-9_]+", p["character"])}
@@ -182,7 +185,8 @@ class BandoriChessApp:
         self.bridge = Companion(self.catalog, config_path, runtime)
         self.tts_cloner = SiliconFlowVoiceCloner(assets, config_path, runtime)
         self.local_voice = LocalVoice(runtime / "tts_cache")
-        self.engine = ChessEngineService(assets)
+        engine_override = str(ConfigManager(config_path).load().get("engine_stockfish_path", "") or "")
+        self.engine = ChessEngineService(assets, stockfish_override=engine_override)
         try:
             self.session = ChessGameSession(
                 self.catalog, self.engine, self.bridge, snapshot_path=runtime / "active_game.json"
@@ -211,6 +215,123 @@ class BandoriChessApp:
         self.bridge.close()
         self.tts_cloner.close()
         self.local_voice.close()
+
+
+def _dir_stats(path: Path, suffixes: tuple[str, ...] | None = None) -> dict[str, int]:
+    """Read-only file count and byte size of a local runtime directory."""
+    if not path.is_dir():
+        return {"files": 0, "bytes": 0}
+    count = 0
+    total = 0
+    try:
+        entries = list(path.iterdir())
+    except OSError:
+        return {"files": 0, "bytes": 0}
+    for item in entries:
+        if suffixes and item.suffix.lower() not in suffixes:
+            continue
+        try:
+            if not item.is_file():
+                continue
+            count += 1
+            total += item.stat().st_size
+        except OSError:
+            continue
+    return {"files": count, "bytes": total}
+
+
+def collect_diagnostics(app: BandoriChessApp) -> dict[str, Any]:
+    """Aggregate read-only runtime facts; never includes secrets or game chat."""
+    runtime = app.runtime
+    tts_cache = runtime / "tts_cache"
+    snapshot = runtime / "active_game.json"
+    db = runtime / "chess.db"
+    voice = app.bridge.get_voice_settings_public()
+    llm = app.bridge.get_llm_settings_public()
+    advanced = get_advanced_settings(app)
+    try:
+        snapshot_stat = snapshot.stat()
+        snapshot_info = {"exists": True, "bytes": snapshot_stat.st_size,
+                         "mtime": snapshot_stat.st_mtime}
+    except OSError:
+        snapshot_info = {"exists": False, "bytes": 0, "mtime": None}
+    try:
+        db_bytes = db.stat().st_size if db.is_file() else 0
+    except OSError:
+        db_bytes = 0
+    return {
+        "ok": True,
+        "app": "bandori-chess-web",
+        "pid": os.getpid(),
+        "engine": app.engine.engine_name,
+        "has_stockfish": app.engine.has_stockfish,
+        "characters": len(app.catalog.list_all()),
+        "outfits": sum(len(items) for items in app.web_models.outfits.values()),
+        "local_installed": voice.get("local_installed", False),
+        "runtime": {
+            "chess_db_bytes": db_bytes,
+            "snapshot": snapshot_info,
+            "tts_cache": {
+                **_dir_stats(tts_cache),
+                "cloud": _dir_stats(tts_cache, (".bin",)),
+                "local": _dir_stats(tts_cache, (".wav",)),
+            },
+        },
+        "settings": {
+            "llm_configured": llm.get("configured", False),
+            "voice_enabled": voice.get("enabled", False),
+            "voice_provider": voice.get("provider", "cloud"),
+            "voice_available": voice.get("available", False),
+        },
+        "cache_policy": {
+            "days": advanced["tts_cache_days"],
+            "max_files": advanced["tts_cache_max_files"],
+        },
+    }
+
+
+def get_advanced_settings(app: BandoriChessApp) -> dict[str, Any]:
+    cfg = ConfigManager(app.config_path).load()
+    path = str(cfg.get("engine_stockfish_path", "") or "").strip()
+    try:
+        days = max(1, min(90, int(cfg.get("tts_cache_days", 14))))
+    except (TypeError, ValueError):
+        days = 14
+    try:
+        max_files = max(20, min(1000, int(cfg.get("tts_cache_max_files", 160))))
+    except (TypeError, ValueError):
+        max_files = 160
+    return {
+        "engine_stockfish_path": path,
+        "stockfish_path_exists": bool(path and Path(path).is_file()),
+        "tts_cache_days": days,
+        "tts_cache_max_files": max_files,
+        "engine": app.engine.engine_name,
+        "has_stockfish": app.engine.has_stockfish,
+    }
+
+
+def save_advanced_settings(app: BandoriChessApp, payload: dict[str, Any]) -> dict[str, Any]:
+    cfg = ConfigManager(app.config_path).load()
+    if "engine_stockfish_path" in payload:
+        path = str(payload.get("engine_stockfish_path") or "").strip()
+        if path and not Path(path).is_file():
+            raise ValueError("Stockfish 路径不存在")
+        cfg.set("engine_stockfish_path", path)
+    if "tts_cache_days" in payload:
+        try:
+            cfg.set("tts_cache_days", max(1, min(90, int(payload.get("tts_cache_days", 14)))))
+        except (TypeError, ValueError) as exc:
+            raise ValueError("缓存天数必须是整数") from exc
+    if "tts_cache_max_files" in payload:
+        try:
+            cfg.set("tts_cache_max_files", max(20, min(1000, int(payload.get("tts_cache_max_files", 160)))))
+        except (TypeError, ValueError) as exc:
+            raise ValueError("缓存上限必须是整数") from exc
+    cfg.save()
+    cfg.flush_save()
+    app.engine.set_stockfish_override(str(cfg.get("engine_stockfish_path", "") or ""))
+    return get_advanced_settings(app)
 
 
 class _ChessHTTPServer(ThreadingHTTPServer):
@@ -351,6 +472,18 @@ def create_http_server(
 
                 if path == "/api/llm/settings":
                     self._send_json({"ok": True, "settings": app.bridge.get_llm_settings_public()})
+                    return
+
+                if path == "/api/voice/settings":
+                    self._send_json({"ok": True, "voice": app.bridge.get_voice_settings_public()})
+                    return
+
+                if path == "/api/diagnostics":
+                    self._send_json(collect_diagnostics(app))
+                    return
+
+                if path == "/api/advanced/settings":
+                    self._send_json({"ok": True, "advanced": get_advanced_settings(app)})
                     return
 
                 if path == "/api/archive":
@@ -596,6 +729,27 @@ def create_http_server(
                     if settings['provider'] != 'local' or not settings['enabled']:
                         app.local_voice.close()
                     self._send_json({"ok": True, "voice": settings})
+                    return
+
+                if path == "/api/diagnostics/cache_prune":
+                    if body.get("confirm") is not True:
+                        raise ValueError("清理语音缓存需要显式确认")
+                    defaults = get_advanced_settings(app)
+                    try:
+                        max_files = max(1, min(1000, int(body.get("max_files", defaults["tts_cache_max_files"]))))
+                        max_age_days = max(0.0, min(365.0, float(body.get("max_age_days", defaults["tts_cache_days"]))))
+                    except (TypeError, ValueError) as exc:
+                        raise ValueError("缓存参数无效") from exc
+                    prune_tts_cache_dir(
+                        app.runtime / "tts_cache",
+                        max_files=max_files,
+                        max_age_sec=int(max_age_days * 86400),
+                    )
+                    self._send_json({"ok": True, "diagnostics": collect_diagnostics(app)})
+                    return
+
+                if path == "/api/advanced/settings":
+                    self._send_json({"ok": True, "advanced": save_advanced_settings(app, body)})
                     return
 
                 self._send_json({"ok": False, "error": f"Unknown endpoint: {path}"}, status=404)

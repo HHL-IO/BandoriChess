@@ -11,6 +11,7 @@ FIELDS = {
     "siliconflow_tts_api_key", "siliconflow_tts_model", "chess_voice_enabled",
     "chess_voice_volume", "chess_voice_speed", "chess_voice_language",
     "chess_sfx_volume", "chess_llm_disable_thinking",
+    "engine_stockfish_path", "tts_cache_days", "tts_cache_max_files",
 }
 _lock = RLock()
 _file_cache: dict[Path, tuple[int, int, dict]] = {}
