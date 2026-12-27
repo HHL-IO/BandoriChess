@@ -10,7 +10,7 @@ FILES = {
         "__init__.py __main__.py api.py board_preview.py browser.py config.py diagnostics.py main.py "
         "lock.py paths.py payloads.py runner.py service.py theme.py webview.py"
     ),
-    "client/ui": "__init__.py shell.py widgets.py",
+    "client/ui": "__init__.py shell.py widgets.py winutil.py",
     "client/ui/pages": (
         "__init__.py data_page.py diagnostics_page.py history_page.py service_page.py settings_page.py"
     ),
@@ -19,12 +19,12 @@ FILES = {
         "local_voice.py openings.py personas.py relationship.py review_engine.py server.py settings.py table_mood.py tts.py web_models.py"
     ),
     "bandori_chess/static": "app.js index.html pieces.js styles.css web_actor.js",
-    "docs": "arena-live.png banner.svg review-panel.png",
+    "docs": "arena-live.png banner.svg console-encore.png review-panel.png",
     "tests": (
         "test_archive_history.py test_board_preview.py test_chess.py test_client.py "
         "test_client_diagnostics.py test_client_lock.py "
         "test_client_runner.py test_client_service.py test_client_ui_smoke.py "
-        "test_client_webview.py test_warmup.py"
+        "test_client_webview.py test_client_winutil.py test_warmup.py"
     ),
     "tools": "build_exe.py GameWindow.cs exe_entry.py portraits.py source_zip.py web_smoke.py",
     "web_stage": "build.mjs",

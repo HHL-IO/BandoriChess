@@ -1,4 +1,4 @@
-"""Main desktop window: modern header, navigation rail, status polling."""
+"""Main desktop window: ink marquee header, setlist rail, paper workspace."""
 from __future__ import annotations
 
 from pathlib import Path
@@ -11,7 +11,7 @@ from client import __version__ as CLIENT_VERSION, browser, theme, webview
 from client.config import ClientConfig, ClientConfigStore, config_path_for
 from client.lock import SingleInstanceLock
 from client.service import ManagedService, ServiceCancelled
-from client.ui import widgets
+from client.ui import widgets, winutil
 from client.ui.pages import Page
 from client.ui.pages.data_page import DataPage
 from client.ui.pages.diagnostics_page import DiagnosticsPage
@@ -25,39 +25,41 @@ TAB_KEYS = ("service", "history", "settings", "data", "diagnostics")
 LEGACY_TABS = {"服务": "service", "棋局记录": "history", "参数配置": "settings",
                "数据检查": "data", "诊断": "diagnostics"}
 NAV_ITEMS = (
-    ("service", "◉", "服务总览", ServicePage),
-    ("history", "♜", "棋局记录", HistoryPage),
-    ("settings", "⚙", "参数配置", SettingsPage),
-    ("data", "▦", "数据检查", DataPage),
-    ("diagnostics", "✦", "诊断报告", DiagnosticsPage),
+    ("service", "服务总览", ServicePage),
+    ("history", "棋局记录", HistoryPage),
+    ("settings", "参数配置", SettingsPage),
+    ("data", "数据检查", DataPage),
+    ("diagnostics", "诊断报告", DiagnosticsPage),
 )
+RAIL_WIDTH = 202
+HEADER_HEIGHT = 80
 
 
 class NavButton(Frame):
-    def __init__(self, master, glyph: str, label: str, command: Callable[[], None]):
+    """Setlist-style rail row: ink block + rose cue when active."""
+
+    def __init__(self, master, label: str, command: Callable[[], None]):
         super().__init__(master, bg=theme.SIDEBAR, bd=0, highlightthickness=0,
                          cursor="hand2")
         self._cmd = command
         self._active = False
         self._hover = False
-        self._children: list[Any] = []
-        self._accent = Canvas(self, width=theme.s(3), height=theme.s(42),
-                              bg=theme.SIDEBAR, highlightthickness=0, bd=0)
-        self._accent.pack(side="left", fill="y")
-        row = Frame(self, bg=theme.SIDEBAR, bd=0, highlightthickness=0)
-        row.pack(side="left", fill="both", expand=True,
-                 padx=(theme.s(10), theme.s(8)), pady=theme.s(5))
-        self._icon = Label(row, text=glyph, bg=theme.SIDEBAR, fg=theme.MUTED,
-                           font=theme.font(13), width=2, anchor="center")
-        self._icon.pack(side="left")
-        self._text = Label(row, text=label, bg=theme.SIDEBAR, fg=theme.MUTED,
-                           font=theme.font(10), anchor="w")
-        self._text.pack(side="left", padx=(theme.s(6), 0))
-        self._children = [self, self._accent, row, self._icon, self._text]
-        for w in self._children:
-            w.bind("<Button-1>", lambda _e: self._cmd())
-            w.bind("<Enter>", lambda _e: self._hover_changed(True))
-            w.bind("<Leave>", lambda _e: self._hover_changed(False))
+        self._bg = theme.SIDEBAR
+        self._marker = Canvas(self, width=theme.s(4), height=1, bg=theme.SIDEBAR,
+                              highlightthickness=0, bd=0)
+        self._marker.pack(side="left", fill="y")
+        self._row = Frame(self, bg=theme.SIDEBAR, bd=0, highlightthickness=0)
+        self._row.pack(side="left", fill="both", expand=True,
+                       padx=(theme.s(14), theme.s(8)), pady=theme.s(13))
+        self._text = Label(self._row, text=label, bg=theme.SIDEBAR,
+                           fg=theme.TEXT_SOFT, font=theme.font(10), anchor="w",
+                           bd=0, highlightthickness=0)
+        self._text.pack(side="left")
+        self._children = [self, self._marker, self._row, self._text]
+        for widget in self._children:
+            widget.bind("<Button-1>", lambda _e: self._cmd())
+            widget.bind("<Enter>", lambda _e: self._hover_changed(True))
+            widget.bind("<Leave>", lambda _e: self._hover_changed(False))
         self._paint()
 
     def _hover_changed(self, on: bool) -> None:
@@ -69,22 +71,22 @@ class NavButton(Frame):
         self._paint()
 
     def _paint(self) -> None:
-        bg = theme.SURFACE_2 if self._active else (
-            theme.mix(theme.SIDEBAR, theme.SURFACE, 0.55) if self._hover
-            else theme.SIDEBAR)
-        fg = theme.TEXT if self._active else (
-            theme.TEXT_SOFT if self._hover else theme.MUTED)
-        for w in self._children:
-            try:
-                w.configure(bg=bg)
-            except tk.TclError:
-                pass
-        self._icon.configure(fg=theme.ACCENT if self._active else fg)
-        self._text.configure(fg=fg)
-        self._accent.delete("all")
         if self._active:
-            self._accent.create_rectangle(0, theme.s(8), theme.s(3), theme.s(34),
-                                          fill=theme.ACCENT, outline="")
+            bg, fg = theme.INK, theme.ON_INK
+        elif self._hover:
+            bg, fg = theme.mix(theme.SIDEBAR, theme.INK, 0.08), theme.TEXT
+        else:
+            bg, fg = theme.SIDEBAR, theme.TEXT_SOFT
+        self._bg = bg
+        self.configure(bg=bg)
+        self._row.configure(bg=bg)
+        self._text.configure(bg=bg, fg=fg,
+                             font=theme.font(10, bold=self._active))
+        self._marker.configure(bg=bg)
+        self._marker.delete("all")
+        if self._active:
+            self._marker.create_rectangle(0, 0, theme.s(4), theme.s(200),
+                                          fill=theme.ROSE, outline="")
 
 
 class ControlPanel(tk.Tk):
@@ -115,13 +117,32 @@ class ControlPanel(tk.Tk):
         h = min(theme.s(self.config.window_height), int(self.winfo_screenheight() * 0.90))
         self.title("Bandori Chess · 对弈控制台")
         self.geometry(f"{w}x{h}")
-        self.minsize(min(theme.s(1040), w), min(theme.s(680), h))
+        self.minsize(min(theme.s(1000), w), min(theme.s(680), h))
         self.configure(bg=theme.BG, padx=0, pady=0)
         self.protocol("WM_DELETE_WINDOW", self.on_close)
+        # Tune the native window as early as possible (some frozen launches
+        # only keep DWM caption attributes that were set before first paint),
+        # then repeat after Tk has mapped the final HWND.  Clearing
+        # CS_HREDRAW/CS_VREDRAW keeps live drags from repainting all 400+
+        # widgets on every resize step, and DWM paints the caption in the same
+        # ink as the marquee header.
+        winutil.enable_fast_resize(self)
+        winutil.set_caption_theme(self, caption=theme.INK, text=theme.ON_INK,
+                                  border=theme.INK)
+        self.update_idletasks()
+        winutil.enable_fast_resize(self)
+        winutil.set_caption_theme(self, caption=theme.INK, text=theme.ON_INK,
+                                  border=theme.INK)
+        # Re-apply once the event loop has mapped the window; some frozen
+        # launches create the final frame only after the first idle pass.
+        self.after(120, lambda: winutil.set_caption_theme(
+            self, caption=theme.INK, text=theme.ON_INK, border=theme.INK))
 
         self._build_header()
         self._build_body()
         self._build_statusbar()
+        # Catch any TkChild class created while the pages were built.
+        winutil.enable_fast_resize(self)
         for idx, key in enumerate(TAB_KEYS):
             self.bind(f"<Control-Key-{idx + 1}>", lambda _e, k=key: self.select_tab(k))
 
@@ -137,84 +158,99 @@ class ControlPanel(tk.Tk):
         self.after(600, self._tick)
 
     def _build_header(self) -> None:
-        bar = Frame(self, bg=theme.BG, bd=0, height=theme.s(74), highlightthickness=0)
-        bar.pack(fill="x", padx=theme.s(20), pady=(theme.s(16), theme.s(12)))
+        bar = Frame(self, bg=theme.INK, bd=0, height=theme.s(HEADER_HEIGHT),
+                    highlightthickness=0)
+        bar.pack(fill="x")
         bar.pack_propagate(False)
 
-        brand = Frame(bar, bg=theme.BG, bd=0)
-        brand.pack(side="left", fill="y")
-        mark_size = theme.s(44)
-        mark = Canvas(brand, width=mark_size, height=mark_size, bg=theme.BG,
+        brand = Frame(bar, bg=theme.INK, bd=0)
+        brand.pack(side="left", fill="y", padx=(theme.s(24), 0))
+        mark_size = theme.s(42)
+        mark = Canvas(brand, width=mark_size, height=mark_size, bg=theme.INK,
                       highlightthickness=0, bd=0)
-        mark.pack(side="left", padx=(0, theme.s(12)))
-        widgets._rounded(mark, 1, 1, mark_size - 1, mark_size - 1, theme.s(12),
-                         fill=theme.mix(theme.SURFACE_2, theme.GIRL_DIM, 0.45),
-                         outline=theme.mix(theme.LINE, theme.GIRL, 0.45), width=1)
-        mark.create_text(mark_size / 2, mark_size / 2, text="♞", fill=theme.ACCENT,
-                         font=theme.font(22), anchor="center")
-        titles = Frame(brand, bg=theme.BG, bd=0)
-        titles.pack(side="left", fill="y")
-        Label(titles, text="Bandori Chess", bg=theme.BG, fg=theme.TEXT,
-              font=theme.font(15, True, display=True), anchor="w"
-              ).pack(anchor="w", pady=(2, 0))
-        Label(titles, text="Live2D 棋手对弈  ·  桌面控制台", bg=theme.BG,
-              fg=theme.MUTED, font=theme.font(9), anchor="w"
-              ).pack(anchor="w")
+        mark.pack(side="left", pady=theme.s(19))
+        widgets._rounded(mark, 1, 1, mark_size - 1, mark_size - 1, theme.s(7),
+                         fill=theme.ROSE, outline="")
+        mark.create_text(mark_size / 2, mark_size / 2 - theme.s(1), text="♞",
+                         fill="#ffffff", font=("Segoe UI Symbol", 20, "bold"),
+                         anchor="center")
+        titles = Frame(brand, bg=theme.INK, bd=0)
+        titles.pack(side="left", fill="y", padx=(theme.s(12), 0))
+        Label(titles, text="Bandori Chess", bg=theme.INK, fg=theme.ON_INK,
+              font=theme.font(20, True, display=True), anchor="w"
+              ).pack(anchor="w", pady=(theme.s(17), 0))
+        Label(titles, text="Live2D 棋手对弈  ·  后台控制台", bg=theme.INK,
+              fg=theme.ON_INK_MUTED, font=theme.font(9), anchor="w"
+              ).pack(anchor="w", pady=(0, theme.s(14)))
 
-        actions = Frame(bar, bg=theme.BG, bd=0)
-        actions.pack(side="right", fill="y")
-        self.toolbar_status = widgets.StatusPill(actions, "stopped", "未启动")
-        self.toolbar_status.pack(side="left", padx=(0, theme.s(14)))
+        actions = Frame(bar, bg=theme.INK, bd=0)
+        actions.pack(side="right", fill="y", padx=(0, theme.s(24)))
+        self.toolbar_status = widgets.StatusPill(actions, "stopped", "未启动",
+                                                 on_dark=True)
+        self.toolbar_status.pack(side="left", padx=(0, theme.s(12)))
         self.btn_toggle = widgets.Button(actions, "启动服务", variant="secondary",
+                                         on_dark=True, height=34, padx=14,
                                          command=self._toggle_service)
         self.btn_toggle.pack(side="left", padx=(0, theme.s(8)))
-        self.btn_refresh_game = widgets.Button(actions, "刷新对弈", variant="secondary",
+        self.btn_refresh_game = widgets.Button(actions, "刷新对弈", variant="ghost",
+                                               on_dark=True, height=34, padx=12,
                                                command=self.refresh_game_window)
         self.btn_refresh_game.pack(side="left", padx=(0, theme.s(8)))
-        self.btn_open = widgets.Button(actions, "进入对弈  ↗", variant="primary",
+        self.btn_open = widgets.Button(actions, "进入对弈", variant="primary",
+                                       on_dark=True, height=34, padx=18,
                                        command=self.open_browser)
         self.btn_open.pack(side="left")
 
     def _build_body(self) -> None:
         body = Frame(self, bg=theme.BG, bd=0, highlightthickness=0)
-        body.pack(fill="both", expand=True, padx=theme.s(20), pady=(0, theme.s(10)))
-        body.columnconfigure(1, weight=1)
+        body.pack(fill="both", expand=True)
+        body.columnconfigure(2, weight=1)
         body.rowconfigure(0, weight=1)
 
         rail = Frame(body, bg=theme.SIDEBAR, bd=0, highlightthickness=0,
-                     width=theme.s(196))
-        rail.grid(row=0, column=0, sticky="nsew", padx=(0, theme.s(14)))
+                     width=theme.s(RAIL_WIDTH))
+        rail.grid(row=0, column=0, sticky="nsew")
         rail.grid_propagate(False)
         rail.columnconfigure(0, weight=1)
         rail.rowconfigure(1, weight=1)
-        Label(rail, text="控制台菜单", bg=theme.SIDEBAR, fg=theme.MUTED,
-              font=theme.font(9), anchor="w").grid(row=0, column=0, sticky="w",
-                                                  padx=theme.s(18),
-                                                  pady=(theme.s(16), theme.s(10)))
+        Frame(body, bg=theme.LINE, width=1, bd=0, highlightthickness=0).grid(
+            row=0, column=1, sticky="ns")
+
+        Label(rail, text="工作台", bg=theme.SIDEBAR, fg=theme.MUTED,
+              font=theme.font(9), anchor="w").grid(
+                  row=0, column=0, sticky="w", padx=theme.s(20),
+                  pady=(theme.s(22), theme.s(12)))
         nav_box = Frame(rail, bg=theme.SIDEBAR, bd=0)
-        nav_box.grid(row=1, column=0, sticky="new", padx=theme.s(8))
+        nav_box.grid(row=1, column=0, sticky="new")
         nav_box.columnconfigure(0, weight=1)
         self.pages: dict[str, Page] = {}
-        for idx, (key, glyph, _label, cls) in enumerate(NAV_ITEMS):
-            btn = NavButton(nav_box, glyph, _label, lambda k=key: self.select_tab(k))
-            btn.grid(row=idx, column=0, sticky="ew", pady=theme.s(2))
+        for idx, (key, label, cls) in enumerate(NAV_ITEMS):
+            btn = NavButton(nav_box, label, lambda k=key: self.select_tab(k))
+            btn.grid(row=idx, column=0, sticky="ew", pady=theme.s(1))
             self._nav[key] = btn
 
         foot = Frame(rail, bg=theme.SIDEBAR, bd=0)
-        foot.grid(row=2, column=0, sticky="ew", padx=theme.s(18),
-                  pady=(theme.s(8), theme.s(16)))
-        Label(foot, text="BC · CONSOLE", bg=theme.SIDEBAR, fg=theme.ACCENT,
+        foot.grid(row=2, column=0, sticky="ew", padx=theme.s(20),
+                  pady=(theme.s(12), theme.s(18)))
+        Frame(foot, bg=theme.LINE, height=1, bd=0, highlightthickness=0).pack(
+            fill="x", pady=(0, theme.s(12)))
+        Label(foot, text="本地会话", bg=theme.SIDEBAR, fg=theme.TEXT_SOFT,
               font=theme.font(9, True), anchor="w").pack(anchor="w")
+        self.nav_url = Label(foot, text="—", bg=theme.SIDEBAR, fg=theme.MUTED,
+                             font=theme.font(8, mono=True), anchor="w",
+                             justify="left", wraplength=theme.s(160))
+        self.nav_url.pack(anchor="w", pady=(theme.s(4), theme.s(2)))
         self.nav_engine = Label(foot, text="引擎  —", bg=theme.SIDEBAR,
-                                fg=theme.MUTED, font=theme.font(9), anchor="w",
-                                wraplength=theme.s(170), justify="left")
-        self.nav_engine.pack(anchor="w", pady=(theme.s(4), 0))
+                                fg=theme.MUTED, font=theme.font(8), anchor="w",
+                                wraplength=theme.s(160), justify="left")
+        self.nav_engine.pack(anchor="w")
 
         content = Frame(body, bg=theme.BG, bd=0, highlightthickness=0)
-        content.grid(row=0, column=1, sticky="nsew")
+        content.grid(row=0, column=2, sticky="nsew",
+                     padx=(theme.s(24), theme.s(24)), pady=(theme.s(16), theme.s(4)))
         content.columnconfigure(0, weight=1)
         content.rowconfigure(0, weight=1)
-        for key, _glyph, _label, cls in NAV_ITEMS:
+        for key, _label, cls in NAV_ITEMS:
             page = cls(content, self)
             self.pages[key] = page
             page.grid(row=0, column=0, sticky="nsew")
@@ -225,14 +261,15 @@ class ControlPanel(tk.Tk):
         self.select_tab(target, activate=False)
 
     def _build_statusbar(self) -> None:
-        bar = Frame(self, bg=theme.SIDEBAR, bd=0, height=theme.s(34),
-                    highlightthickness=0)
-        bar.pack(fill="x", padx=theme.s(20), pady=(0, theme.s(12)))
-        bar.pack_propagate(False)
-        self.statusbar = Label(bar, text="", bg=theme.SIDEBAR, fg=theme.MUTED,
+        bar = Frame(self, bg=theme.BG, bd=0)
+        bar.pack(fill="x", padx=(theme.s(24), theme.s(24)), pady=(0, theme.s(10)))
+        Frame(bar, bg=theme.LINE, height=1, bd=0, highlightthickness=0).pack(fill="x")
+        row = Frame(bar, bg=theme.BG, bd=0)
+        row.pack(fill="x", pady=(theme.s(6), 0))
+        self.statusbar = Label(row, text="", bg=theme.BG, fg=theme.MUTED,
                                font=theme.font(9), anchor="w")
         self.statusbar.pack(side="left", fill="x", expand=True)
-        Label(bar, text="关闭控制台将停止其托管的服务", bg=theme.SIDEBAR,
+        Label(row, text="关闭控制台将停止其托管的服务", bg=theme.BG,
               fg=theme.MUTED, font=theme.font(9), anchor="e"
               ).pack(side="right", padx=(theme.s(12), 0))
 
@@ -377,10 +414,11 @@ class ControlPanel(tk.Tk):
                 label += " · 语音预热中"
             self.toolbar_status.set_status(status, label)
             self.nav_engine.configure(text=f"引擎  {engine}")
+            self.nav_url.configure(text=self.service.api.base_url.replace("http://", ""))
             self.statusbar.configure(
                 text=(toast or
                       f"地址 {self.service.api.base_url}/   ·   PID {pid}   ·   引擎 {engine}"),
-                fg=theme.OK if toast else theme.MUTED,
+                fg=theme.TEAL if toast else theme.MUTED,
             )
             active = status in ("running", "external")
             self.btn_open.configure(state="normal" if active else "disabled")

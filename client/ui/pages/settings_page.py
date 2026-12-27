@@ -7,7 +7,8 @@ from client import theme
 from client.payloads import build_advanced_payload, build_llm_payload, build_voice_payload
 from client.ui.pages import Page
 from client.ui.widgets import (Button, Card, CardHeader, Choice, Field, Segmented,
-                               ScrollableFrame, Slider, Toggle, confirm, error, notify)
+                               PageHeader, ScrollableFrame, Slider, Toggle,
+                               confirm, error, notify)
 
 
 class SettingsPage(Page):
@@ -16,19 +17,23 @@ class SettingsPage(Page):
     def __init__(self, master, app):
         super().__init__(master, app)
         self.configure(bg=theme.BG)
-        self.rowconfigure(1, weight=1)
+        self.rowconfigure(2, weight=1)
         self.columnconfigure(0, weight=1)
         self.presets: list[dict] = []
         self._loaded_snapshot: dict | None = None
         self._service_active: bool | None = None
 
+        PageHeader(self, "参数配置",
+                   "管理棋手的大模型、语音演出与引擎缓存；密钥仅显示掩码。"
+                   ).grid(row=0, column=0, sticky="ew", pady=(0, theme.s(8)))
+
         self.segment = Segmented(self, [
             ("llm", "大模型与身份"), ("voice", "语音与演出"), ("advanced", "引擎与缓存")
         ], self._show_tab)
-        self.segment.grid(row=0, column=0, sticky="w", pady=(0, 10))
+        self.segment.grid(row=1, column=0, sticky="w", pady=(0, theme.s(8)))
 
         scroll = ScrollableFrame(self)
-        scroll.grid(row=1, column=0, sticky="nsew")
+        scroll.grid(row=2, column=0, sticky="nsew")
         card = Card(scroll.body, pad=18)
         card.pack(fill="x", padx=(0, 2), pady=(0, 2))
         self.tabs = card.body
@@ -42,7 +47,7 @@ class SettingsPage(Page):
         scroll.bind_wheel_to_children()
 
         bar = Frame(self, bg=theme.BG, bd=0)
-        bar.grid(row=2, column=0, sticky="e", pady=(10, 0))
+        bar.grid(row=3, column=0, sticky="e", pady=(theme.s(9), 0))
         self.btn_reload = Button(bar, "重新读取", variant="ghost",
                                  command=self._on_reload_click)
         self.btn_reload.pack(side="left", padx=(0, 8))

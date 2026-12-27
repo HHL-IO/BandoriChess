@@ -3,12 +3,13 @@ from __future__ import annotations
 
 from datetime import datetime
 import time
-from tkinter import Canvas, Frame, Label, ttk
+from tkinter import Frame, Label, ttk
 
 from client import theme
 from client.ui.pages import Page
 from client.ui.widgets import (Button, Card, CardHeader, Field, Segmented,
-                               ScrollableFrame, confirm, error, notify)
+                               PageHeader, ScrollableFrame, SlimScrollbar,
+                               confirm, error, notify)
 
 
 _CACHE_TTL = 6.0  # seconds a fetched tab may be reused when switching sub-pages
@@ -68,42 +69,34 @@ def _recent_moves(state: dict) -> str:
 
 
 class StatTile(Frame):
-    """Rounded metric tile with small label and prominent value."""
+    """Hairline metric block: label, value, no card-inside-card chrome."""
 
     def __init__(self, master, label: str, value: str = "—", *, height: int = 66):
-        super().__init__(master, bg=theme.BG, bd=0, highlightthickness=0)
-        self.configure(height=theme.s(height))
-        self.pack_propagate(False)
-        self._height = height
-        self.canvas = Canvas(self, width=1, height=1, bg=theme.BG,
-                             highlightthickness=0, bd=0)
-        self.canvas.place(relx=0, rely=0, relwidth=1, relheight=1)
-        self.box = Frame(self, bg=theme.SURFACE_2, bd=0, highlightthickness=0)
-        self.box.pack(fill="both", expand=True, padx=theme.s(11), pady=theme.s(9))
-        Label(self.box, text=label, bg=theme.SURFACE_2, fg=theme.MUTED,
-              font=theme.font(9), anchor="w").pack(anchor="w")
-        self.value = Label(self.box, text=value, bg=theme.SURFACE_2, fg=theme.TEXT,
+        super().__init__(master, bg=theme.SURFACE, bd=0, highlightthickness=0)
+        self._last_w = 0
+        self._min_h = theme.s(height)
+        Frame(self, bg=theme.LINE, height=1, bd=0, highlightthickness=0).pack(
+            fill="x", pady=(0, theme.s(7)))
+        Label(self, text=label, bg=theme.SURFACE, fg=theme.MUTED,
+              font=theme.font(8), anchor="w").pack(anchor="w")
+        self.value = Label(self, text=value, bg=theme.SURFACE, fg=theme.TEXT,
                            font=theme.font(10, True), anchor="w", justify="left",
-                           wraplength=240)
-        self.value.pack(anchor="w", pady=(3, 0))
-        self.bind("<Configure>", self._redraw)
+                           wraplength=theme.s(170))
+        self.value.pack(anchor="w", pady=(theme.s(2), theme.s(8)))
+        self.bind("<Configure>", self._fit)
 
-    def _redraw(self, _event=None) -> None:
-        w = max(2, self.winfo_width())
-        h = max(2, self.winfo_height())
-        self.canvas.delete("all")
-        from client.ui.widgets import _rounded
-        _rounded(self.canvas, 1, 1, w - 2, h - 2, theme.s(11),
-                 fill=theme.SURFACE_2, outline=theme.LINE_SOFT, width=1)
-        self.value.configure(wraplength=max(80, w - theme.s(24)))
+    def _fit(self, event) -> None:
+        width = max(80, int(event.width) - theme.s(6))
+        if abs(width - self._last_w) > 8:
+            self._last_w = width
+            self.value.configure(wraplength=width)
 
     def set(self, value) -> None:
         self.value.configure(text=str(value if value not in (None, "") else "—"))
 
 
 def _make_tree(master, columns: list[tuple[str, str, int]], height: int = 10):
-    frame = Frame(master, bg=theme.SURFACE_2, bd=0, highlightthickness=1,
-                  highlightbackground=theme.LINE_SOFT)
+    frame = Frame(master, bg=theme.SURFACE, bd=0, highlightthickness=0)
     frame.columnconfigure(0, weight=1)
     frame.rowconfigure(0, weight=1)
     tree = ttk.Treeview(frame, columns=[c for c, _, _ in columns],
@@ -111,12 +104,12 @@ def _make_tree(master, columns: list[tuple[str, str, int]], height: int = 10):
     for key, heading, width in columns:
         tree.heading(key, text=heading)
         tree.column(key, width=theme.s(width), anchor="w", stretch=(width > 80))
-    scroll = ttk.Scrollbar(frame, orient="vertical", command=tree.yview)
-    hscroll = ttk.Scrollbar(frame, orient="horizontal", command=tree.xview)
+    scroll = SlimScrollbar(frame, command=tree.yview)
+    hscroll = SlimScrollbar(frame, command=tree.xview, orient="horizontal")
     tree.configure(yscrollcommand=scroll.set, xscrollcommand=hscroll.set)
     tree.grid(row=0, column=0, sticky="nsew")
-    scroll.grid(row=0, column=1, sticky="ns")
-    hscroll.grid(row=1, column=0, sticky="ew")
+    scroll.grid(row=0, column=1, sticky="ns", padx=(theme.s(2), 0))
+    hscroll.grid(row=1, column=0, sticky="ew", pady=(theme.s(2), 0))
     return frame, tree
 
 
@@ -133,7 +126,6 @@ class DataPage(Page):
     def __init__(self, master, app):
         super().__init__(master, app)
         self.configure(bg=theme.BG)
-        self.rowconfigure(1, weight=1)
         self.columnconfigure(0, weight=1)
 
         self._active_subtab = "game"
@@ -142,20 +134,24 @@ class DataPage(Page):
         self._cache_at: dict[str, float] = {}
         self._characters: list[dict] = []
 
-        bar = Frame(self, bg=theme.BG, bd=0)
-        bar.grid(row=0, column=0, sticky="ew", pady=(0, 10))
-        Label(bar, text="只读查看服务数据，不改动棋局与关系存档", bg=theme.BG,
-              fg=theme.MUTED, font=theme.font(9), anchor="w"
-              ).pack(side="left")
-        self.btn_refresh = Button(bar, "刷新数据", variant="primary", height=30,
-                                  command=lambda: self.reload(force=True))
-        self.btn_refresh.pack(side="right")
+        def header_actions(parent, bg):
+            bar = Frame(parent, bg=bg, bd=0)
+            self.btn_refresh = Button(bar, "刷新数据", variant="primary", height=28,
+                                      size=9, padx=12,
+                                      command=lambda: self.reload(force=True))
+            self.btn_refresh.pack(side="left")
+            return bar
+
+        PageHeader(self, "数据检查",
+                   "只读查看当前棋局、棋手关系与本地资源，不改动存档。",
+                   right=header_actions).grid(row=0, column=0, sticky="ew",
+                                              pady=(0, theme.s(8)))
 
         self.segment = Segmented(self, [
             ("game", "当前对局"), ("characters", "棋手与关系"),
             ("runtime", "资源与缓存"),
         ], self._show_tab)
-        self.segment.grid(row=1, column=0, sticky="w", pady=(0, 10))
+        self.segment.grid(row=1, column=0, sticky="w", pady=(0, theme.s(8)))
 
         scroll = ScrollableFrame(self)
         scroll.grid(row=2, column=0, sticky="nsew")
@@ -214,7 +210,7 @@ class DataPage(Page):
             ("style", "棋风", 130), ("wins", "胜", 48), ("draws", "和", 48),
             ("losses", "负", 48), ("affection", "好感", 55), ("trust", "信任", 55),
             ("familiarity", "熟悉", 55), ("opening", "常下开局", 170),
-        ], height=12)
+        ], height=7)
         frame.grid(row=1, column=0, sticky="nsew", padx=18, pady=(0, 16))
 
     def _build_runtime_tab(self):

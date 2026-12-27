@@ -5,6 +5,7 @@ Skipped automatically on headless machines where Tk cannot open a display.
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import tempfile
 import time
@@ -61,6 +62,14 @@ class ControlPanelSmokeTests(unittest.TestCase):
             app.withdraw()
             try:
                 self._pump(app, 0.8)
+                if os.name == "nt":
+                    from client.ui import winutil
+                    styles = winutil.tk_class_styles(app)
+                    self.assertIn("TkChild", styles)
+                    self.assertTrue(styles, "no Tk window classes found")
+                    self.assertTrue(all(not (style & 0x0003)
+                                        for style in styles.values()),
+                                    f"live resize still repaints: {styles}")
                 for key in ("service", "history", "settings", "data", "diagnostics"):
                     app.select_tab(key)
                     self._pump(app, 0.2)

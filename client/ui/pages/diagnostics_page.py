@@ -1,12 +1,13 @@
 """Read-only diagnostics page showing a redacted runtime report."""
 from __future__ import annotations
 
-from tkinter import Frame, Label, Text, ttk
+from tkinter import Frame, Label, Text
 
 from client import __version__ as CLIENT_VERSION, theme
 from client.diagnostics import build_report
 from client.ui.pages import Page
-from client.ui.widgets import Button, Card, CardHeader, error, notify
+from client.ui.widgets import (Button, Card, CardHeader, PageHeader,
+                               SlimScrollbar, error, notify)
 from client.webview import game_window_status
 
 
@@ -17,30 +18,38 @@ class DiagnosticsPage(Page):
         super().__init__(master, app)
         self.configure(bg=theme.BG)
         self.columnconfigure(0, weight=1)
-        self.rowconfigure(0, weight=1)
+        self.rowconfigure(1, weight=1)
 
-        card = Card(self, pad=18)
-        card.grid(row=0, column=0, sticky="nsew", pady=(0, 12))
+        PageHeader(self, "诊断报告",
+                   "自动脱敏的运行信息，便于排查服务与对弈窗口问题。"
+                   ).grid(row=0, column=0, sticky="ew", pady=(0, theme.s(10)))
+
+        card = Card(self, pad=14)
+        card.grid(row=1, column=0, sticky="nsew", pady=(0, theme.s(9)))
         card.body.rowconfigure(1, weight=1)
         card.body.columnconfigure(0, weight=1)
-        CardHeader(card.body, "诊断报告", "自动脱敏，可安全复制"
-                   ).grid(row=0, column=0, sticky="w", pady=(0, 8))
+        CardHeader(card.body, "运行报告", "密钥与私有路径已隐藏，可安全复制"
+                   ).grid(row=0, column=0, sticky="w", pady=(0, theme.s(8)))
         Button(card.body, "刷新报告", variant="ghost", height=28, size=9,
-               command=self.refresh).grid(row=0, column=1, sticky="e", pady=(0, 8))
-        self.text = Text(card.body, height=16, bg=theme.SURFACE_2, fg=theme.TEXT_SOFT,
-                         insertbackground=theme.TEXT, relief="flat", borderwidth=0,
-                         highlightthickness=1, highlightbackground=theme.LINE_SOFT,
-                         font=theme.font(9, mono=True), padx=12, pady=10, wrap="word")
+               padx=10, command=self.refresh).grid(
+                   row=0, column=1, sticky="e", pady=(0, theme.s(8)))
+        self.text = Text(card.body, height=16, bg=theme.INK, fg=theme.ON_INK_SOFT,
+                         insertbackground=theme.ON_INK, relief="flat", borderwidth=0,
+                         highlightthickness=0, selectbackground=theme.ROSE_DEEP,
+                         selectforeground="#ffffff",
+                         font=theme.font(9), padx=theme.s(14),
+                         pady=theme.s(12), wrap="word")
         self.text.grid(row=1, column=0, sticky="nsew")
-        scroll = ttk.Scrollbar(card.body, orient="vertical", command=self.text.yview)
+        scroll = SlimScrollbar(card.body, command=self.text.yview)
         self.text.configure(yscrollcommand=scroll.set)
-        scroll.grid(row=1, column=1, sticky="ns")
+        scroll.grid(row=1, column=1, sticky="ns", padx=(theme.s(2), 0))
 
         bar = Frame(self, bg=theme.BG, bd=0)
-        bar.grid(row=1, column=0, sticky="e", pady=(0, 4))
+        bar.grid(row=2, column=0, sticky="e", pady=(0, theme.s(2)))
         Label(bar, text="报告已隐藏密钥与私有路径", bg=theme.BG, fg=theme.MUTED,
               font=theme.font(9), anchor="w").pack(side="left")
         Button(bar, "复制报告", variant="primary", height=30,
+               size=9, padx=13,
                command=self._copy).pack(side="right", padx=(theme.s(12), 0))
 
     def refresh(self) -> None:

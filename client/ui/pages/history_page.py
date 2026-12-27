@@ -16,8 +16,8 @@ from client.board_preview import (
 )
 from client.ui.pages import Page
 from client.ui.widgets import (
-    Button, Card, Choice, Field, ScrollableFrame, confirm, error, notify,
-    save_unfinished_dialog,
+    Button, Card, Choice, Field, PageHeader, ScrollableFrame, SlimScrollbar,
+    confirm, error, notify, save_unfinished_dialog,
 )
 
 
@@ -41,7 +41,7 @@ class BoardPreview(Canvas):
     def __init__(self, master, size: int = 176):
         side = theme.s(size)
         super().__init__(master, width=side, height=side, bg=theme.SURFACE_2,
-                         highlightthickness=1, highlightbackground=theme.LINE_SOFT,
+                         highlightthickness=1, highlightbackground=theme.LINE,
                          bd=0, takefocus=0)
         self._board: dict[str, str] = {}
         self._last_move: tuple[str, str] | None = None
@@ -122,28 +122,34 @@ class HistoryPage(Page):
         scroll.grid(row=0, column=0, sticky="nsew")
         content = scroll.body
         content.columnconfigure(0, weight=1)
+        content.rowconfigure(1, weight=1)
         self._scroll = scroll
 
-        # ── Top bar ────────────────────────────────────────────────────────
-        top = Frame(content, bg=theme.BG, bd=0)
-        top.grid(row=0, column=0, sticky="ew", pady=(0, 10))
-        Label(top, text="回顾过往棋局 · 只读预览，不影响当前对弈", bg=theme.BG,
-              fg=theme.MUTED, font=theme.font(9), anchor="w").pack(side="left")
-        Button(top, "继续当前对局", variant="ghost", height=28, size=9,
-               command=self._continue_current).pack(side="right", padx=(6, 0))
-        Button(top, "保存当前为中途对局", variant="secondary", height=28, size=9,
-               command=self._save_current).pack(side="right", padx=(6, 0))
-        Button(top, "刷新", variant="ghost", height=28, size=9,
-               command=lambda: self.reload(force=True)).pack(side="right", padx=(6, 0))
+        def header_actions(parent, bg):
+            bar = Frame(parent, bg=bg, bd=0)
+            Button(bar, "刷新", variant="ghost", height=28, size=9, padx=10,
+                   command=lambda: self.reload(force=True)).pack(
+                       side="left", padx=(0, theme.s(4)))
+            Button(bar, "保存当前为中途对局", variant="secondary", height=28, size=9,
+                   padx=12, command=self._save_current).pack(
+                       side="left", padx=(0, theme.s(4)))
+            Button(bar, "继续当前对局", variant="ghost", height=28, size=9, padx=10,
+                   command=self._continue_current).pack(side="left")
+            return bar
+
+        PageHeader(content, "棋局记录",
+                   "回看每一局，从任意一手重新开始；实际对弈在独立窗口中完成。",
+                   right=header_actions).grid(row=0, column=0, sticky="ew",
+                                              pady=(0, theme.s(8)))
 
         # ── Match list ─────────────────────────────────────────────────────
-        list_card = Card(content, pad=14)
-        list_card.grid(row=1, column=0, sticky="ew", pady=(0, 10))
+        list_card = Card(content, pad=10)
+        list_card.grid(row=1, column=0, sticky="nsew", pady=(0, theme.s(8)))
         lb = list_card.body
         filters = Frame(lb, bg=theme.SURFACE, bd=0)
-        filters.pack(fill="x", pady=(0, 8))
-        search = Field(filters, "搜索（对手 / 开局 / 日期）", width=22)
-        search.pack(side="left", padx=(0, 10))
+        filters.pack(fill="x", pady=(0, theme.s(6)))
+        search = Field(filters, "搜索（对手 / 开局 / 日期）", width=20)
+        search.pack(side="left", padx=(0, theme.s(10)))
         self._search_var = search.var
         self._search_var.trace_add("write", lambda *_: self._fill_matches(keep_selection=True))
         self.result_filter = Choice(
@@ -151,41 +157,41 @@ class HistoryPage(Page):
             [("全部结果", "all"), ("胜利", "win"), ("和棋", "draw"),
              ("惜败", "loss"), ("未完成", "unfinished")],
             current="all",
-            on_change=lambda _value: self._fill_matches(keep_selection=True), width=12,
+            on_change=lambda _value: self._fill_matches(keep_selection=True), width=11,
         )
-        self.result_filter.pack(side="left", padx=(0, 10))
+        self.result_filter.pack(side="left", padx=(0, theme.s(10)))
         self.count_label = Label(filters, text="", bg=theme.SURFACE, fg=theme.MUTED,
                                  font=theme.font(9), anchor="e")
         self.count_label.pack(side="right")
 
-        tree_frame = Frame(lb, bg=theme.SURFACE_2, bd=0, highlightthickness=1,
-                           highlightbackground=theme.LINE_SOFT)
-        tree_frame.pack(fill="x")
+        self.empty_label = Label(lb, text="", bg=theme.SURFACE, fg=theme.MUTED,
+                                 font=theme.font(9), anchor="w", justify="left")
+        self.empty_label.pack(side="bottom", fill="x", pady=(theme.s(5), 0))
+        tree_frame = Frame(lb, bg=theme.SURFACE, bd=0, highlightthickness=0)
+        tree_frame.pack(fill="both", expand=True)
         tree_frame.columnconfigure(0, weight=1)
         tree_frame.rowconfigure(0, weight=1)
         self.tree = ttk.Treeview(
             tree_frame,
             columns=("played", "opponent", "result", "accuracy", "plies", "opening", "tag"),
-            show="headings", height=7, selectmode="browse",
+            show="headings", height=3, selectmode="browse",
         )
         for key, heading, width in (
-            ("played", "时间", 96), ("opponent", "对手", 84), ("result", "结果", 54),
-            ("accuracy", "准确度", 58), ("plies", "步数", 44), ("opening", "开局", 150),
-            ("tag", "标记", 76),
+            ("played", "时间", 106), ("opponent", "对手", 82), ("result", "结果", 52),
+            ("accuracy", "准确度", 60), ("plies", "步数", 44), ("opening", "开局", 150),
+            ("tag", "标记", 62),
         ):
             self.tree.heading(key, text=heading)
-            self.tree.column(key, width=theme.s(width), anchor="w", stretch=(key == "opening"))
-        yscroll = ttk.Scrollbar(tree_frame, orient="vertical", command=self.tree.yview)
+            self.tree.column(key, width=theme.s(width), anchor="w",
+                             stretch=(key == "opening"))
+        yscroll = SlimScrollbar(tree_frame, command=self.tree.yview)
         self.tree.configure(yscrollcommand=yscroll.set)
         self.tree.grid(row=0, column=0, sticky="nsew")
-        yscroll.grid(row=0, column=1, sticky="ns")
+        yscroll.grid(row=0, column=1, sticky="ns", padx=(theme.s(2), 0))
         self.tree.bind("<<TreeviewSelect>>", self._on_select_match)
-        self.empty_label = Label(lb, text="", bg=theme.SURFACE, fg=theme.MUTED,
-                                 font=theme.font(9), anchor="w", justify="left")
-        self.empty_label.pack(fill="x", pady=(6, 0))
 
         # ── Selected match detail ─────────────────────────────────────────
-        detail_card = Card(content, pad=14)
+        detail_card = Card(content, pad=10)
         detail_card.grid(row=2, column=0, sticky="ew")
         db = detail_card.body
         self.detail_title = Label(db, text="选择一局开始回顾", bg=theme.SURFACE,
@@ -193,61 +199,62 @@ class HistoryPage(Page):
         self.detail_title.pack(fill="x")
         self.detail_meta = Label(db, text="", bg=theme.SURFACE, fg=theme.MUTED,
                                  font=theme.font(9), anchor="w", justify="left",
-                                 wraplength=theme.s(650))
-        self.detail_meta.pack(fill="x", pady=(2, 8))
+                                 wraplength=theme.s(680))
+        self.detail_meta.pack(fill="x", pady=(theme.s(1), theme.s(6)))
         body_row = Frame(db, bg=theme.SURFACE, bd=0)
         body_row.pack(fill="x")
 
         left = Frame(body_row, bg=theme.SURFACE, bd=0)
         left.pack(side="left", anchor="n")
-        self.board = BoardPreview(left, size=176)
+        self.board = BoardPreview(left, size=148)
         self.board.pack()
         nav = Frame(left, bg=theme.SURFACE, bd=0)
-        nav.pack(fill="x", pady=(6, 0))
-        Button(nav, "⏮", variant="ghost", height=26, size=9, min_width=28, padx=6,
+        nav.pack(fill="x", pady=(theme.s(6), 0))
+        Button(nav, "⏮", variant="ghost", height=26, size=9, min_width=24, padx=3,
                command=lambda: self._step_to(0)).pack(side="left")
-        Button(nav, "◀", variant="ghost", height=26, size=9, min_width=28, padx=6,
-               command=lambda: self._step_by(-1)).pack(side="left", padx=(4, 0))
+        Button(nav, "◀", variant="ghost", height=26, size=9, min_width=24, padx=3,
+               command=lambda: self._step_by(-1)).pack(side="left", padx=(theme.s(2), 0))
         self.ply_label = Label(nav, text="0 / 0", bg=theme.SURFACE, fg=theme.TEXT_SOFT,
-                               font=theme.font(9))
-        self.ply_label.pack(side="left", padx=(6, 0))
-        Button(nav, "▶", variant="ghost", height=26, size=9, min_width=28, padx=6,
-               command=lambda: self._step_by(1)).pack(side="left", padx=(4, 0))
-        Button(nav, "⏭", variant="ghost", height=26, size=9, min_width=28, padx=6,
-               command=lambda: self._step_to(9999)).pack(side="left", padx=(4, 0))
+                               font=theme.font(9, mono=True))
+        self.ply_label.pack(side="left", padx=(theme.s(4), 0))
+        Button(nav, "▶", variant="ghost", height=26, size=9, min_width=24, padx=3,
+               command=lambda: self._step_by(1)).pack(side="left", padx=(theme.s(4), 0))
+        Button(nav, "⏭", variant="ghost", height=26, size=9, min_width=24, padx=3,
+               command=lambda: self._step_to(9999)).pack(side="left", padx=(theme.s(2), 0))
 
         right = Frame(body_row, bg=theme.SURFACE, bd=0)
-        right.pack(side="left", fill="both", expand=True, padx=(14, 0))
+        right.pack(side="left", fill="both", expand=True, padx=(theme.s(12), 0))
         move_wrap = Frame(right, bg=theme.SURFACE_2, bd=0, highlightthickness=1,
                           highlightbackground=theme.LINE_SOFT)
         move_wrap.pack(fill="both", expand=True)
         self.move_list = Listbox(
-            move_wrap, height=8, bg=theme.SURFACE_2, fg=theme.TEXT_SOFT,
-            selectbackground=theme.GIRL_DIM, selectforeground=theme.TEXT,
+            move_wrap, height=7, bg=theme.SURFACE_2, fg=theme.TEXT_SOFT,
+            selectbackground=theme.ROSE_TINT, selectforeground=theme.TEXT,
             highlightthickness=0, bd=0, font=theme.font(9, mono=True),
             activestyle="none", exportselection=False,
         )
         self.move_list.pack(side="left", fill="both", expand=True,
                             padx=theme.s(8), pady=theme.s(6))
-        mscroll = ttk.Scrollbar(move_wrap, orient="vertical", command=self.move_list.yview)
+        mscroll = SlimScrollbar(move_wrap, command=self.move_list.yview)
         self.move_list.configure(yscrollcommand=mscroll.set)
-        mscroll.pack(side="right", fill="y")
+        mscroll.pack(side="right", fill="y", padx=(0, theme.s(2)))
         self.move_list.bind("<<ListboxSelect>>", self._on_move_selected)
         self.mistake_note = Label(right, text="", bg=theme.SURFACE, fg=theme.MUTED,
                                   font=theme.font(9), anchor="w", justify="left",
                                   wraplength=theme.s(360))
-        self.mistake_note.pack(fill="x", pady=(6, 0))
+        self.mistake_note.pack(fill="x", pady=(theme.s(5), 0))
 
-        actions = Frame(db, bg=theme.SURFACE, bd=0)
-        actions.pack(fill="x", pady=(10, 0))
+        actions = Frame(right, bg=theme.SURFACE, bd=0)
+        actions.pack(fill="x", pady=(theme.s(6), 0))
         self.btn_continue = Button(actions, "从此处继续（新分支）", variant="primary",
-                                   height=32, size=9, command=self._continue_from_here)
-        self.btn_continue.pack(side="left", padx=(0, 8))
+                                   height=30, size=9, padx=13,
+                                   command=self._continue_from_here)
+        self.btn_continue.pack(side="left", padx=(0, theme.s(7)))
         self.btn_review = Button(actions, "打开复盘（对弈窗口）", variant="accent",
-                                 height=32, size=9, command=self._open_review)
-        self.btn_review.pack(side="left", padx=(0, 8))
-        self.btn_copy = Button(actions, "复制 PGN", variant="ghost", height=32, size=9,
-                               command=self._copy_pgn)
+                                 height=30, size=9, padx=13, command=self._open_review)
+        self.btn_review.pack(side="left", padx=(0, theme.s(7)))
+        self.btn_copy = Button(actions, "复制 PGN", variant="ghost", height=30, size=9,
+                               padx=10, command=self._copy_pgn)
         self.btn_copy.pack(side="left")
 
         scroll.bind_wheel_to_children()
@@ -299,6 +306,13 @@ class HistoryPage(Page):
             self._set_detail(None)
             self.detail_title.configure(text="服务未运行，无法读取棋局历史")
         self._update_actions()
+        self._refresh_scroll()
+
+    def _refresh_scroll(self) -> None:
+        try:
+            self._scroll.refresh()
+        except Exception:
+            pass
 
     def _fill_matches(self, keep_selection: bool = False) -> None:
         for item in self.tree.get_children():
@@ -375,6 +389,7 @@ class HistoryPage(Page):
             self._selected_key = ""
             self._loading_key = ""
             self._set_detail(None)
+        self._refresh_scroll()
 
     # ── Detail / preview ───────────────────────────────────────────────────
     def _on_select_match(self, _event=None) -> None:
@@ -429,6 +444,7 @@ class HistoryPage(Page):
             self.ply_label.configure(text="0 / 0")
             self.mistake_note.configure(text="")
             self._update_actions()
+            self._refresh_scroll()
             return
         match = detail.get("match") or {}
         san_moves = detail.get("san_moves") or []
@@ -476,6 +492,7 @@ class HistoryPage(Page):
             self.mistake_note.configure(text="本局暂无收录错题。")
         self._preview_ply = len(san_moves)
         self._update_preview()
+        self._refresh_scroll()
 
     def _update_preview(self) -> None:
         detail = self._detail
